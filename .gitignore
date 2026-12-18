@@ -32,3 +32,4 @@ identity
 /user_ca.pub
 /identity.pub
 /identity-cert.pub
+/swarm-secrets/

@@ -1,10 +1,16 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+import io
 import json
+import os
+from pathlib import Path
 import re
 import http.client
 import socket
 import threading
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -235,6 +241,15 @@ class Tools(unittest.TestCase):
 
 class Transport(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        patch_home = patch.object(Path, 'home', return_value=home)
+        patch_home.start()
+        self.addCleanup(patch_home.stop)
+        self.root = home / '.swarm-heart'
+        self.root.mkdir(mode=0o700)
+        self.store = self.root / 'swarm-secrets'
         self.http = server.Endpoint('lo0', 0, None, {'lab': 'lab.local'}, b'test')
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.addCleanup(self.http.server_close)
@@ -249,6 +264,130 @@ class Transport(unittest.TestCase):
         response = client.getresponse()
         self.assertEqual(response.status, status)
         return response.read()
+
+    def secret(self, tool, *, failed=False, headers=None, **args):
+        msg = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+               'params': {'name': tool, 'arguments': {'host': 'lab', **args}}}
+        body = self.request(200, json.dumps(msg).encode(), **(headers or {}))
+        self.assertNotIn(b'private-fixture', body)
+        result = json.loads(body)['result']
+        self.assertEqual(result['isError'], failed)
+        if not failed:
+            return json.loads(result['content'][0]['text'])
+
+    def test_secret_lifecycle(self):
+        meta = dict(name='CI_TOKEN', description='Repository access')
+        record = dict(meta, value='private-fixture\n$spaces "🚀"')
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(self.secret('list_secrets'), {'secrets': []})
+            self.assertEqual(self.secret('set_secret', **record), meta)
+            file, = self.store.iterdir()
+            self.assertEqual(json.loads(file.read_text()), record)
+            self.assertEqual(self.store.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            with file.open() as old:
+                self.secret('set_secret', **dict(record, value='private-fixture-2'))
+                self.assertEqual(json.load(old), record)
+            self.assertFalse(file.exists())
+            file, = self.store.iterdir()
+            self.assertEqual(json.loads(file.read_text())['value'], 'private-fixture-2')
+            self.assertEqual(self.secret('get_secret', name='CI_TOKEN'), meta)
+            other = dict(name='A', description='CI')
+            self.secret('set_secret', **other, value='private-fixture-3')
+            self.assertEqual(self.secret('list_secrets'), {'secrets': [other, meta]})
+            self.secret('delete_secret', name='CI_TOKEN', failed=True)
+            self.secret('delete_secret', name='CI_TOKEN', confirm='A', failed=True)
+            self.assertTrue(file.exists())
+            self.assertEqual(self.secret('delete_secret', name='CI_TOKEN', confirm='CI_TOKEN'), {'ok': True})
+            self.assertFalse(file.exists())
+            self.secret('get_secret', name='CI_TOKEN', failed=True)
+            self.assertEqual(self.secret('list_secrets'), {'secrets': [other]})
+        self.assertNotIn('private-fixture', log.getvalue())
+
+    def test_secret_validation(self):
+        record = dict(name='TOKEN', description='test', value='private-fixture')
+        body = dict(jsonrpc='2.0', id=9, method='tools/call',
+                    params=dict(name='set_secret', arguments=dict(record, host='lab')))
+        self.request(401, json.dumps(body).encode(), Authorization='Bearer wrong')
+        self.assertFalse(self.store.exists())
+        for name in (None, [], '../X', 'x', '1X', 'A\n', 'X' * 65, 'DYLD_TEST', 'LD_TEST', 'PATH', 'BASH_ENV'):
+            self.secret('set_secret', failed=True, **dict(record, name=name))
+            self.secret('get_secret', failed=True, name=name)
+            self.secret('delete_secret', failed=True, name=name, confirm=name)
+        for bad in [dict(host='other'), dict(host=[]), dict(extra='unknown'),
+                    dict(description=None), dict(description=' '), dict(description='a' * 257),
+                    dict(description='bad\0text'), dict(value=''), dict(value=False),
+                    dict(value='private-fixture\0'), dict(value='🚀' * 2049), dict(value='\ud800')]:
+            self.secret('set_secret', failed=True, **dict(record, **bad))
+        self.secret('set_secret', failed=True, name='TOKEN', value='private-fixture')
+        self.secret('get_secret', failed=True, name='TOKEN', value='private-fixture')
+        self.secret('list_secrets', failed=True, name='TOKEN')
+        self.assertEqual(self.secret('list_secrets'), {'secrets': []})
+
+    def test_secret_store_rejects_unsafe_files(self):
+        record = dict(name='CI', description='read-only', value='private-fixture')
+        outside = self.root / 'outside'
+        outside.mkdir(mode=0o700)
+        self.store.symlink_to(outside)
+        self.secret('set_secret', failed=True, **record)
+        self.store.unlink()
+        self.store.mkdir(mode=0o700)
+        path = self.store / 'CI.00000000000000000001.json'
+        victim = outside / 'original'
+        victim.write_text(json.dumps(record))
+        victim.chmod(0o600)
+        path.symlink_to(victim)
+        self.secret('get_secret', name='CI', failed=True)
+        self.secret('delete_secret', name='CI', confirm='CI', failed=True)
+        self.secret('set_secret', failed=True, **record)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(list(outside.iterdir()), [victim])
+        path.unlink()
+        os.link(victim, path)
+        self.secret('get_secret', name='CI', failed=True)
+        path.unlink()
+        path.write_text('private-fixture')
+        path.chmod(0o600)
+        self.secret('list_secrets', failed=True)
+        path.write_text(json.dumps(record))
+        path.chmod(0o644)
+        self.secret('get_secret', name='CI', failed=True)
+        path.chmod(0o600)
+        self.store.chmod(0o755)
+        self.secret('list_secrets', failed=True)
+
+    def test_failed_secret_rotation_keeps_previous_value(self):
+        record = dict(name='CI', description='first', value='private-fixture')
+        self.secret('set_secret', **record)
+        file, = self.store.iterdir()
+        with patch.object(os, 'replace', side_effect=OSError('private-fixture')):
+            self.secret('set_secret', **dict(record, description='next', value='other'), failed=True)
+        self.assertEqual(list(self.root.iterdir()), [self.store])
+        self.assertEqual(list(self.store.iterdir()), [file])
+        self.assertEqual(json.loads(file.read_text()), record)
+
+    def test_interrupted_rotation_selects_latest_and_deletes_every_generation(self):
+        record = dict(name='CI', description='first', value='private-fixture')
+        self.secret('set_secret', **record)
+        with patch.object(os, 'unlink', side_effect=OSError()):
+            self.secret('set_secret', **dict(record, description='new'), failed=True)
+        self.assertEqual(len(list(self.store.iterdir())), 2)
+        latest = dict(name='CI', description='new')
+        self.assertEqual(self.secret('get_secret', name='CI'), latest)
+        self.assertEqual(self.secret('list_secrets'), {'secrets': [latest]})
+        self.secret('delete_secret', name='CI', confirm='CI')
+        self.assertEqual(list(self.store.iterdir()), [])
+
+    def test_secret_capacity(self):
+        description = '🧪' * 256
+        def put(i):
+            return self.secret('set_secret', name=f'TOKEN_{i:02d}', description=description,
+                               value='private-fixture')
+        with ThreadPoolExecutor(4) as workers:
+            expected = list(workers.map(put, range(40)))
+        self.secret('set_secret', name='EXTRA', description='full', value='private-fixture', failed=True)
+        self.assertEqual(put(0), expected[0])
+        self.assertEqual(self.secret('list_secrets'), {'secrets': expected})
 
     def test_address_changes_on_one_listener(self):
         self.request(405, method='GET')
@@ -276,6 +415,10 @@ class Transport(unittest.TestCase):
         data = self.request(200, b'{"jsonrpc":"2.0","method":"tools/list","id":5}',
                             Host=authority, Origin='https://' + authority, Authorization='Bearer admin')
         self.assertEqual(set(server.TOOLS), {row['name'] for row in json.loads(data)['result']['tools']})
+        headers = {'Host': authority, 'Authorization': 'Bearer admin'}
+        meta = dict(name='TOKEN', description='test')
+        self.secret('set_secret', headers=headers, **meta, value='private-fixture')
+        self.assertEqual(self.secret('get_secret', headers=headers, name='TOKEN'), meta)
 
     def test_boundary(self):
         self.request(401, Authorization='Bearer wrong')
@@ -296,7 +439,12 @@ class Transport(unittest.TestCase):
         entries = {tool['name']: tool for tool in json.loads(tools)['result']['tools']}
         self.assertEqual(set(entries), {'list_hosts', 'list_blueprints', 'list_vms', 'create_vm',
                                         'start_vm', 'stop_vm', 'delete_vm', 'authorize_ssh_key',
-                                        'revoke_ssh_key', 'list_ssh_keys'})
+                                        'revoke_ssh_key', 'list_ssh_keys', 'set_secret', 'list_secrets',
+                                        'get_secret', 'delete_secret'})
+        secret_schema = entries['set_secret']['inputSchema']
+        self.assertEqual(secret_schema['required'], ['host', 'name', 'description', 'value'])
+        self.assertTrue(re.fullmatch(secret_schema['properties']['name']['pattern'], 'CI_TOKEN'))
+        self.assertIn('confirm', entries['delete_secret']['inputSchema']['required'])
         for tool in ('authorize_ssh_key', 'revoke_ssh_key', 'list_ssh_keys'):
             schema = entries[tool]['inputSchema']
             keys = ['host', 'target'] if tool == 'list_ssh_keys' else ['host', 'target', 'public_key']

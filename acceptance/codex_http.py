@@ -19,7 +19,8 @@ from server import fingerprint, guest_ssh, public_key, valid_grant, valid_port
 
 READ_ONLY = {'list_hosts', 'list_blueprints', 'list_vms', 'list_ssh_keys'}
 LIFECYCLE = {'create_vm', 'start_vm', 'stop_vm', 'delete_vm'}
-TOOLS = READ_ONLY | LIFECYCLE | {'authorize_ssh_key', 'revoke_ssh_key'}
+SECRET_TOOLS = {'set_secret', 'get_secret', 'list_secrets', 'delete_secret'}
+TOOLS = READ_ONLY | LIFECYCLE | SECRET_TOOLS | {'authorize_ssh_key', 'revoke_ssh_key'}
 
 
 def authorize(call, path, host):
