@@ -1,0 +1,16 @@
+{
+  "defaultProvider": "fireworks",
+  "defaultModel": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+  "defaultThinkingLevel": "high",
+  "terminal": {
+    "showImages": false
+  },
+  "packages": [
+    {
+      "source": "git:github.com/backnotprop/pstack@51534cf6ba81c69ebb734fb66478adc4409b9a31",
+      "extensions": [],
+      "prompts": [],
+      "themes": []
+    }
+  ]
+}

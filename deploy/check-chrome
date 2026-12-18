@@ -1,0 +1,62 @@
+#!/usr/local/libexec/swarm-heart/node
+'use strict';
+const assert = require('node:assert/strict');
+const { userInfo } = require('node:os');
+const { statSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
+
+async function check() {
+  const args = process.argv.slice(2);
+  const [name, number] = args.length ? args : ['root', '0'];
+  const uid = Number(number);
+  if (args.length) {
+    assert.equal(args.length, 2);
+    assert.match(name, /^[a-z][a-z0-9_-]{0,30}$/);
+    assert.ok(uid >= 501 && uid < 65534 && String(uid) === number);
+  }
+  assert.equal(process.getuid(), uid);
+  assert.equal(process.geteuid(), uid);
+  assert.equal(statSync('/dev/console').uid, uid);
+  assert.equal(userInfo().username, name);
+  assert.equal(process.env.HOME, uid ? '/Users/' + name : '/var/root');
+  assert.equal(process.env.USER, name);
+  assert.equal(process.env.LOGNAME, name);
+  const run = (path, ...args) => execFileSync(path, args, { encoding: 'utf8', timeout: 15000 }).trim();
+  assert.equal(run('/bin/launchctl', 'managername'), 'Aqua');
+  if (!uid) assert.equal(run('/usr/local/bin/swarm-guest', 'gui', 'session'), 'gui=ok');
+  const { chromium } = require('./playwright-core');
+  const browser = await chromium.launch({
+    channel: 'chrome', headless: false, chromiumSandbox: true, timeout: 15000,
+    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 200 }, deviceScaleFactor: 1, offline: true });
+    page.setDefaultTimeout(5000);
+    await page.setContent('<style>body{margin:0;background:blue}div{width:50vw;height:100vh;background:red}</style><div></div>');
+    const png = await page.screenshot({ type: 'png' });
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    const rendered = await page.evaluate(async base64 => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${base64}`;
+      await image.decode();
+      if (image.width !== 320 || image.height !== 200) return false;
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      const [r, g, b, a] = ctx.getImageData(80, 100, 1, 1).data;
+      const [r2, g2, b2, a2] = ctx.getImageData(240, 100, 1, 1).data;
+      return r > 220 && g < 40 && b < 40 && a === 255 &&
+        r2 < 40 && g2 < 40 && b2 > 220 && a2 === 255;
+    }, png.toString('base64'));
+    assert.ok(rendered, 'unexpected Chrome screenshot');
+  } finally {
+    await browser.close();
+  }
+}
+
+check().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

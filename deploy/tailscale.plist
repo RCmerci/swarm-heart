@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>org.swarm-heart.tailscale</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/tailscaled</string>
+    <string>--tun=userspace-networking</string>
+    <string>--statedir=/Users/ACCOUNT/.swarm-heart/tailscale</string>
+    <string>--socket=/Users/ACCOUNT/.swarm-heart/tailscale/control.sock</string>
+    <string>--no-logs-no-support</string>
+  </array>
+  <key>StandardErrorPath</key><string>/Users/ACCOUNT/.swarm-heart/tailscale/daemon.log</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>15</integer>
+</dict></plist>

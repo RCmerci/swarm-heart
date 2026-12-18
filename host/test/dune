@@ -1,0 +1,22 @@
+(copy_files ../command.ml)
+(copy_files ../guest_ip.ml)
+(copy_files ../ssh_forward.ml)
+(copy_files ../ssh_forward.mli)
+(copy_files ../ssh_interface.c)
+
+(test
+ (name test_guest_ip)
+ (modules test_guest_ip guest_ip command)
+ (libraries unix threads))
+
+(test
+ (name test_ssh_forward)
+ (foreign_stubs (language c) (names ssh_interface))
+ (modules test_ssh_forward ssh_forward command)
+ (libraries unix threads))
+
+(rule
+ (alias runtest)
+ (deps fake_tools.py ../sign-user-cert ../../deploy/guest-sshd.conf ../../mcp/server.py
+       ../../deploy/pi/settings.json ../../deploy/pi/mcp.json)
+ (action (run python3 %{dep:test_fleet.py} %{exe:../swarm_host.exe})))

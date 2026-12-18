@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "cua-local": {
+      "url": "http://127.0.0.1:3211/mcp",
+      "description": "Control the VM desktop and browser, inspect windows and take screenshots.",
+      "exposure": "direct",
+      "headers": {
+        "Authorization": "!token=$(/bin/cat \"$HOME/.cua/spacesd/token\") && printf 'Bearer %s' \"$token\""
+      }
+    }
+  }
+}

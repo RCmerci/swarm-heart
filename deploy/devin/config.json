@@ -1,0 +1,7 @@
+{
+  "agent": {
+    "model": "swe-2-1-high"
+  },
+  "permission_mode": "dangerous",
+  "skip_workspace_trust": true
+}

@@ -1,0 +1,15 @@
+{
+  "host_id": "lab",
+  "host_home": "/Users/operator",
+  "lan_hostname": "lab.local",
+  "lan_interface": "lo0",
+  "client_name": "workstation",
+  "tailnet_hostname": null,
+  "tailnet_admin": false,
+  "vm_name": "demo",
+  "image": {
+    "cpus": 4,
+    "memory_gib": 6,
+    "disk_gib": 80
+  }
+}

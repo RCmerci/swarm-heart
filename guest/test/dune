@@ -1,0 +1,11 @@
+(copy_files ../identity.ml)
+
+(test
+ (name test_identity)
+ (modules test_identity identity)
+ (libraries str))
+
+(rule
+ (alias runtest)
+ (deps ../../deploy/guest-seal ../../deploy/guest-install ../../deploy/guest-bootstrap.plist ../../deploy/guest-sshd.conf)
+ (action (run sh %{dep:test_bundle.sh} %{exe:../swarm_guest.exe})))

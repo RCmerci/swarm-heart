@@ -1,0 +1,4 @@
+(rule
+ (alias runtest)
+ (deps server.py)
+ (action (run python3 -B %{dep:test_server.py})))

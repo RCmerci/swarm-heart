@@ -1,0 +1,34 @@
+# Local runs and acceptance captures
+/.alma-snapshots/
+/.audit/
+/acceptance/*.png
+/acceptance/*.mov
+/acceptance/*.mp4
+.DS_Store
+
+# Build and test output
+/_build/
+/_opam/
+/guest.tar
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local service state, credentials and signing material
+/config.json
+/.swarm-heart/
+.env
+.env.*
+!.env.example
+*.token
+*.pem
+*.key
+auth.json
+host_ca
+user_ca
+identity
+/host_ca.pub
+/user_ca.pub
+/identity.pub
+/identity-cert.pub

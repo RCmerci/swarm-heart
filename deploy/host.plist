@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.swarm-heart.host</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/ACCOUNT/.local/bin/swarm-host</string><string>daemon</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>/Users/ACCOUNT</string>
+    <key>SWARM_HOST_DIR</key><string>/Users/ACCOUNT/.swarm-heart</string>
+    <key>SWARM_BLUEPRINTS</key><string>/Users/ACCOUNT/.swarm-heart/blueprints</string>
+    <key>SWARM_TAILSCALE_SOCKET</key><string>/Users/ACCOUNT/.swarm-heart/tailscale/control.sock</string>
+    <key>SWARM_LUME_STORAGE</key><string>/Users/ACCOUNT/.lume</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/Users/ACCOUNT/.local/bin:/opt/homebrew/bin</string>
+  </dict>
+  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>1024</integer></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <!-- Clean up short-lived helpers. Each Lume runner has its own process group. -->
+  <key>AbandonProcessGroup</key><false/>
+  <key>ThrottleInterval</key><integer>15</integer>
+</dict>
+</plist>

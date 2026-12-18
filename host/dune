@@ -1,0 +1,22 @@
+(executable
+ (name swarm_host)
+ (public_name swarm-host)
+ (package swarm_heart)
+ (foreign_stubs (language c) (names safe_open vm_spawn ssh_interface))
+ (libraries unix threads yojson yaml base64 digestif))
+
+(rule
+ (action
+  (with-stdout-to devin_defaults.ml
+   (progn
+    (echo "let json = {json|")
+    (cat ../deploy/devin/config.json)
+    (echo "|json}")))))
+
+(rule
+ (action
+  (with-stdout-to pi_guest.ml
+   (progn
+    (echo "let script = {py|")
+    (cat pi_login.py)
+    (echo "|py}")))))

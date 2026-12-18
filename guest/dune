@@ -1,0 +1,9 @@
+(copy_files ../host/safe_open.c)
+
+(executable
+ (name swarm_guest)
+ (public_name swarm-guest)
+ (package swarm_heart)
+ (modules swarm_guest identity)
+ (foreign_stubs (language c) (names safe_open))
+ (libraries unix str))

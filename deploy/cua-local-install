@@ -1,0 +1,187 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use File::Temp qw(tempfile);
+use JSON::PP;
+
+umask 0077;
+my $mode = shift // '';
+my $install = $mode eq 'install';
+my $usage = "usage: /usr/bin/perl cua-local-install install [--root /mounted/Data]\n";
+die $usage unless $install || $mode eq 'login';
+my $root = '';
+if (@ARGV) {
+    die $usage unless @ARGV == 2 && $ARGV[0] eq '--root';
+    $root = abs_path($ARGV[1]) // die $usage;
+    die $usage if $root eq '/' || $root eq '/System/Volumes/Data' || !-d $root;
+} elsif ($install) {
+    die "Guest administrator required\n" unless $> == 0 && $^O eq 'darwin';
+}
+
+my $home = "$root/Users/lume";
+my $app = "$root/Applications/Cua Spacesd.app/Contents/MacOS/cua-spacesd";
+my $label = 'com.trycua.spacesd';
+my $job = "/Library/LaunchAgents/$label.plist";
+my $runner = '/opt/cua/bin/cua-local-install';
+my $token = "$home/.cua/spacesd/token";
+my $config = "$home/.config/devin/mcp_config.json";
+my $url = 'http://127.0.0.1:3211/mcp';
+my $json = JSON::PP->new->utf8->canonical;
+
+sub safe_path {
+    my ($path) = @_;
+    while ($path ne $root && $path ne '/') {
+        die "unexpected symlink: $path\n" if -l $path;
+        $path = dirname($path);
+    }
+}
+
+safe_path($_) for ($app, $token, $config, "$root$job", "$home$job", "$root$runner");
+sub query {
+    my @command = @_;
+    open my $pipe, '-|', @command or die "cannot run @command: $!\n";
+    my @lines = <$pipe>;
+    close $pipe or die "@command failed (status $?)\n";
+    chomp @lines;
+    return @lines;
+}
+
+my ($uid, $gid) = (lstat $home)[4,5];
+die "cannot stat lume home $home: $!\n" unless defined $uid;
+die "not a directory: $home\n" unless -d _;
+die "invalid lume home owner: UID 0\n" unless $uid;
+if (!$root) {
+    my @ids = query('/usr/bin/id', '-u', 'lume');
+    die "invalid id -u lume result\n" unless @ids == 1 && $ids[0] =~ /\A[1-9][0-9]*\z/;
+    my @record = query('/usr/bin/dscl', '.', '-read', '/Users/lume', 'UniqueID', 'NFSHomeDirectory');
+    my @uids = grep { /^UniqueID:/ } @record;
+    my @homes = grep { /^NFSHomeDirectory:/ } @record;
+    die "missing, ambiguous or invalid lume UniqueID\n"
+        unless @uids == 1 && $uids[0] =~ /\AUniqueID: ([1-9][0-9]*)\z/;
+    my $account = $1;
+    die "lume UID mismatch: id=$ids[0], dscl=$account\n" unless $account eq $ids[0];
+    die "missing or ambiguous lume NFSHomeDirectory\n" unless @homes == 1;
+    die "unexpected lume $homes[0] (expected /Users/lume)\n"
+        unless $homes[0] eq 'NFSHomeDirectory: /Users/lume';
+    die "unexpected dscl output for lume\n" unless @record == 2;
+    die "lume home owner UID $uid differs from account UID $account\n" unless $uid eq $account;
+}
+die "run login as lume only (expected UID $uid, effective UID $>)\n" if !$install && $> != $uid;
+die "missing original Spacesd bundle\n" unless -f $app && -x _;
+
+sub user_dir {
+    my ($dir) = @_;
+    unless (-d $dir) {
+        mkdir $dir, 0700 or die "mkdir $dir: $!\n";
+        chown($uid, $gid, $dir) or die "chown $dir: $!\n" if $> == 0;
+    }
+    die "unexpected directory owner: $dir\n" unless (stat $dir)[4] == $uid;
+}
+
+sub read_file {
+    my ($path) = @_;
+    die "expected regular file: $path\n" unless -f $path;
+    open my $input, '<', $path or die "open $path: $!\n";
+    local $/;
+    my $data = <$input>;
+    close $input or die "read $path: $!\n";
+    return $data;
+}
+
+sub publish {
+    my ($path, $data, $permissions, $system) = @_;
+    my ($output, $tmp) = tempfile('.cua-local-XXXXXXXX', DIR => dirname($path), UNLINK => 1);
+    print {$output} $data or die "write $path: $!\n";
+    close $output or die "close $path: $!\n";
+    chmod($permissions, $tmp) or die "chmod $path: $!\n";
+    if (!$system && $> == 0) {
+        chown($uid, $gid, $tmp) or die "chown $path: $!\n";
+    }
+    if ($path eq $token) {
+        link($tmp, $path) or die "publish token: $!\n";
+        unlink($tmp) or die "unlink temporary token: $!\n";
+    } else {
+        rename($tmp, $path) or die "replace $path: $!\n";
+    }
+}
+
+if ($install) {
+    my $seed = "$root/private/etc/cua/env-token";
+    safe_path($seed);
+    die "not a clean template: existing token\n" if -e $token || -e $seed;
+    die "missing Cua install directory\n" unless -d dirname("$root$runner");
+    if (!$root) {
+        my $target = "gui/$uid/$label";
+        if (system("/bin/launchctl print $target >/dev/null 2>&1") == 0) {
+            system('/bin/launchctl', 'bootout', $target) == 0
+                or die "cannot unload Spacesd agent\n";
+        }
+        system('/usr/bin/pgrep', '-x', 'cua-spacesd') == 256
+            or die "stop all Spacesd processes before sealing\n";
+    }
+} else {
+    die "global Spacesd agent still installed\n" if -e "$root$job";
+}
+
+user_dir($_) for ("$home/.config", "$home/.config/devin");
+my $settings = -e $config ? eval { $json->decode(read_file($config)) } : {};
+die "invalid Devin MCP config\n" unless ref($settings) eq 'HASH';
+$settings->{mcpServers} = {} unless exists $settings->{mcpServers};
+my $servers = $settings->{mcpServers};
+die "invalid mcpServers\n" unless ref($servers) eq 'HASH';
+my $entry = {url => $url, disabled => JSON::PP::true};
+my $existing = $servers->{'cua-local'};
+my $is_template = !exists($servers->{'cua-local'}) || $json->encode($existing) eq $json->encode($entry);
+
+if ($install) {
+    die "reserved MCP name cua-local already used\n" unless $is_template;
+    user_dir($_) for ("$home/Library", "$home/Library/LaunchAgents");
+    publish("$root$runner", read_file($0), 0755, 1);
+    for my $old ("$root$job", "$root/opt/cua/bin/start-spacesd.sh") {
+        next unless -e $old || -l $old;
+        unlink($old) or die "cannot retire $old\n";
+    }
+    $servers->{'cua-local'} = $entry;
+    publish($config, $json->encode($settings), 0600);
+    my $plist = <<PLIST;
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>$label</string>
+<key>AssociatedBundleIdentifiers</key><string>com.trycua.cua-env-driver</string>
+<key>ProgramArguments</key><array><string>/usr/bin/perl</string><string>$runner</string><string>login</string></array>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>10</integer>
+<key>ProcessType</key><string>Interactive</string>
+</dict></plist>
+PLIST
+    publish("$home$job", $plist, 0644);
+    exit 0;
+}
+
+for my $dir ("$home/.cua", "$home/.cua/spacesd") {
+    user_dir($dir);
+    chmod(0700, $dir) or die "private state directory required\n";
+}
+unless (-e $token) {
+    die "missing token for configured server\n" unless $is_template;
+    open my $random, '<', '/dev/urandom' or die "no system randomness\n";
+    read($random, my $bytes, 32) == 32 or die "insufficient randomness\n";
+    close $random;
+    publish($token, unpack('H*', $bytes), 0600);
+}
+my @metadata = lstat $token;
+die "unsafe token file\n" unless -f _ && $metadata[4] == $uid && $metadata[3] == 1
+    && ($metadata[2] & 0777) == 0600 && $metadata[7] == 64;
+my $secret = read_file($token);
+die "invalid token\n" unless $secret =~ /\A[0-9a-f]{64}\z/;
+$entry = {url => $url, headers => {Authorization => "Bearer $secret"}};
+die "unexpected cua-local configuration\n" unless $is_template || $json->encode($existing) eq $json->encode($entry);
+$servers->{'cua-local'} = $entry;
+publish($config, $json->encode($settings), 0600);
+%ENV = (HOME => $home, USER => 'lume', LOGNAME => 'lume', PATH => '/usr/bin:/bin:/usr/sbin:/sbin',
+        CUA_ENV_TOKEN_FILE => $token);
+exec $app, 'serve', '--listen', '127.0.0.1:3211' or die "cannot start Spacesd\n";
