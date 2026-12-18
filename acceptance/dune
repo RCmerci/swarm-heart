@@ -3,3 +3,8 @@
  (deps ../swarm_config.py ../config.example.json ../mcp/server.py
        ../deploy/host.plist ../deploy/org.swarm-heart.mcp.plist)
  (action (run python3 -B %{dep:test_config.py})))
+
+(rule
+ (alias runtest)
+ (deps ../mcp/server.py ../deploy/skills/secrets-inspect/secrets-inspect)
+ (action (run python3 -B %{dep:test_secrets.py})))

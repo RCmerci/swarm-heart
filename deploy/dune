@@ -1,0 +1,4 @@
+(rule
+ (alias runtest)
+ (deps skills/secrets-inspect/secrets-inspect)
+ (action (run python3 -B %{dep:test_secrets_inspect.py})))
