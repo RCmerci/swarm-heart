@@ -20,3 +20,11 @@
     (echo "let script = {py|")
     (cat pi_login.py)
     (echo "|py}")))))
+
+(rule
+ (action
+  (with-stdout-to secret_guest.ml
+   (progn
+    (echo "let script = {py|")
+    (cat secret_install.py)
+    (echo "|py}")))))

@@ -1,6 +1,6 @@
 # Share VM access over Tailscale
 
-Use a dedicated clone for coworkers you trust with the entire `lume` account.
+Use a dedicated clone for coworkers you trust with the entire `lume` account. Every clone, including a shared desktop, can read all [Host-managed VM secrets](secrets.md).
 They can read files, run commands, and reach services accessible from the NAT network.
 A port rule controls incoming connections. It cannot isolate users inside a Guest.
 Choose either the administrator setup or the single-VM setup. Keep the LAN MCP token private.

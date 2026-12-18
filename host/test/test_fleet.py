@@ -663,6 +663,83 @@ ForceCommand /usr/bin/id -un
             self.assertNotIn("bridge", spec)
             self.ok("delete", name)
 
+    def prepare_secret_skill(self):
+        source = self.state / "skills/secrets-inspect"
+        source.mkdir(parents=True, mode=0o700)
+        skill = source / "SKILL.md"
+        skill.write_text("---\nname: secrets-inspect\ndescription: Test skill\n---\nskill-fixture\n")
+        skill.chmod(0o600)
+        cli = source / "secrets-inspect"
+        cli.write_text("#!/bin/sh\necho skill-fixture\n")
+        cli.chmod(0o700)
+        return skill, cli
+
+    def test_secret_skill(self):
+        skill, cli = self.prepare_secret_skill()
+        self.spec("desktop", gui=True)
+        self.spec("shared-desktop", gui=True)
+        home = self.root / "guest"
+        target = home / ".agents/skills/secrets-inspect/SKILL.md"
+        command = home / ".local/bin/secrets-inspect"
+        other = home / ".agents/skills/other/SKILL.md"
+        other.parent.mkdir(parents=True)
+        other.write_text("preserve")
+        self.boot()
+        for blueprint in ("shared-desktop", "desktop", "auto"):
+            self.ok("create", blueprint=blueprint)
+            self.wait_state("ready")
+            args = self.worker()["args"]
+            shares = [args[i+1] for i, arg in enumerate(args) if arg == "--shared-dir"]
+            exchange = self.state / (self.vm() / ".swarm-id").read_text() / "exchange"
+            store = self.state / "swarm-secrets"
+            self.assertEqual(shares, [f"{exchange}:rw", f"{store}:ro"])
+            self.assertEqual(store.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(target.read_bytes(), skill.read_bytes())
+            self.assertEqual(command.read_bytes(), cli.read_bytes())
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(command.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(subprocess.check_output([command]), b"skill-fixture\n")
+            self.assertEqual(other.read_text(), "preserve")
+            self.ok("delete")
+            target.unlink()
+            command.unlink()
+
+    def test_secret_skill_restart(self):
+        skill, cli = self.prepare_secret_skill()
+        self.boot()
+        self.ok("create")
+        self.wait_state("ready")
+        target = self.root / "guest/.agents/skills/secrets-inspect/SKILL.md"
+        command = self.root / "guest/.local/bin/secrets-inspect"
+        inode = command.stat().st_ino
+        self.ok("stop")
+        skill.write_text(skill.read_text() + "Updated\n")
+        self.ok("start")
+        self.wait_state("ready")
+        self.assertEqual(target.read_bytes(), skill.read_bytes())
+        self.assertEqual(command.stat().st_ino, inode)
+        self.ok("stop")
+        cli.chmod(0o777)
+        skill.write_text(skill.read_text() + "Incomplete\n")
+        self.ok("start")
+        self.wait_state("retrying")
+        self.assertNotIn("Incomplete", target.read_text())
+        self.ok("stop")
+        cli.chmod(0o700)
+        target.unlink()
+        target.symlink_to(skill)
+        cli.write_text("#!/bin/sh\necho replaced\n")
+        self.ok("start")
+        self.wait_state("retrying")
+        self.assertEqual(subprocess.check_output([command]), b"skill-fixture\n")
+        self.assertTrue(target.is_symlink())
+
+    def test_secret_share_rejects_symlink(self):
+        (self.state / "swarm-secrets").symlink_to(self.root)
+        self.boot()
+        self.assertIn("error", self.rpc("create", name="one"))
+        self.assertFalse((self.vm() / "worker").exists())
+
     def test_desktop_needs_ssh_not_login(self):
         self.spec("desktop", gui=True)
         self.boot()

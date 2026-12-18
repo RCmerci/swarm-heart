@@ -26,14 +26,15 @@ def ssh(args):
         assert "-oHostKeyAlias=" + ops[2] in args
         print("wrong" if (root / "wrong-binding").exists() else "auto-v1")
     elif ops[:3] == ["/opt/homebrew/opt/python@3.11/bin/python3.11", "-I", "-c"]:
-        assert all("fw_fixture" not in arg for arg in args)
+        assert all("fw_fixture" not in arg and "skill-fixture" not in arg for arg in args)
         home = root / "guest"
         home.mkdir(mode=0o700, exist_ok=True)
         script, = shlex.split(ops[3])
         script = script.replace("/Users/lume", str(home)).replace("/usr/local/bin/pi", str(root / "pi"))
-        with (root / "pi-attempts").open("a") as log:
-            log.write("probe\n" if ops[4] == "0" else "send\n")
-        os.execve(sys.executable, [sys.executable, "-I", "-c", script, ops[4]], {"HOME": str(home)})
+        if len(ops) == 5:
+            with (root / "pi-attempts").open("a") as log:
+                log.write("probe\n" if ops[4] == "0" else "send\n")
+        os.execve(sys.executable, [sys.executable, "-I", "-c", script, *ops[4:]], {"HOME": str(home)})
     elif ops[:2] == ["/usr/bin/perl", "-e"] and len(ops) == 3:
         assert "-T" in args
         alias = next(a.split("=")[1] for a in args if a.startswith("-oHostKeyAlias="))

@@ -14,6 +14,10 @@ Follow the [Guest](guest/README.md) and [Host](host/README.md) instructions for 
 
 VMs start with Lume NAT. To check that a Guest can reach Google through the Host TUN, follow the [NAT verification steps](host/README.md#verify-nat-and-the-host-tun).
 
+## VM secrets
+
+Use [secrets-inspect](deploy/secrets.md) to pass named secrets to commands in Pi, Devin, or a shell. All VMs, including shared desktops, have read access to every stored value.
+
 ## Private deployment settings
 
 Create `config.json` in the repository root on the Host and on the administrator's Mac. Git ignores this file. Use the same deployment values on both machines. Keep tokens, private keys and passwords in their existing secret stores. Builds and tests use synthetic data and need no private configuration.
@@ -98,7 +102,7 @@ Run the commands from the repository root with Python 3.9+ and the official Code
    python3 -B acceptance/codex_http.py --smoke
    ```
 
-A successful read-only check discovers ten tools and queries `list_hosts`, `list_blueprints` and `list_vms`. Expect the configured Host ID, `desktop` and zero or more VMs. Omitting the flag also runs the read-only check. Run the isolated client tests with `python3 -B acceptance/test_mac_client.py` (requires OpenSSL and Codex CLI).
+The read-only check verifies the full MCP tool set and queries `list_hosts`, `list_blueprints` and `list_vms`. Expect the configured Host ID, `desktop` and zero or more VMs. Omitting the flag also runs the read-only check. Run the isolated client tests with `python3 -B acceptance/test_mac_client.py` (requires OpenSSL and Codex CLI).
 
 To check that the VM named in the private profile appears in the inventory, run `python3 -B acceptance/codex_http.py --check-vm`. The inventory checks accept only the configured LAN endpoint or an explicitly enabled Tailscale administrator endpoint with its matching token variable.
 
@@ -138,7 +142,7 @@ Anyone with the MCP token can grant persistent access to current and future VMs,
 
 ## Separate lifecycle verification (mutates VMs)
 
-Run this check from the LAN so the raw TCP checks can reach the configured LAN hostname. Expect ten tools, the configured Host ID and blueprint desktop. Anonymous POST must return 401; authenticated GET /mcp returns 405 and GET / returns 404. With permission to create and delete a temporary desktop, run the following and wait for both ready states and inventory restoration:
+Run this check from the LAN so the raw TCP checks can reach the configured LAN hostname. Expect the configured Host ID and the desktop blueprint. Anonymous POST must return 401; authenticated GET /mcp returns 405 and GET / returns 404. With permission to create and delete a temporary desktop, run the following and wait for both ready states and inventory restoration:
 
     python3 acceptance/codex_http.py --lifecycle
 

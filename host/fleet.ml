@@ -236,6 +236,7 @@ let sync_keys vm ip =
 
 let monitor vm epoch =
   let active () = current_epoch vm epoch in
+  let skill_installed = ref false in
   let update state = Mutex.protect vm.lock (fun () ->
     check (vm.epoch = epoch) "VM changed";
     set_state vm state;
@@ -257,6 +258,13 @@ let monitor vm epoch =
            | Some ca ->
              let ip = address vm in
              check (ready vm ip && running vm) "not ready";
+             if not !skill_installed then (
+               check (active ()) "VM changed";
+               (try Secret_skill.install (ssh vm ip)
+                with exn ->
+                  Printf.eprintf "%s: secrets-inspect installation failed, retrying\n%!" vm.name;
+                  raise exn);
+               skill_installed := true);
              initialize vm epoch ip;
              Mutex.protect vm.keys (fun () ->
                check (active ()) "VM changed";
@@ -283,7 +291,8 @@ let start vm =
         with Unix.Unix_error _ -> fail "cannot bind SSH port");
     let display = if desktop vm then ["--display";"native"] else ["--no-display"] in
     Vm_process.launch (lume vm "run" (display @ ["--vnc";"disabled";
-      "--shared-dir";Enrollment.share vm.id ^ ":rw";"--network";network]));
+      "--shared-dir";Enrollment.share vm.id ^ ":rw";
+      "--shared-dir";Secret_skill.share () ^ ":ro";"--network";network]));
     (* Do not let a second start or a stop race the first run lock. *)
     let deadline = now () +. 15. in
     let rec confirm () =
