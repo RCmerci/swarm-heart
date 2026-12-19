@@ -11,20 +11,31 @@ import time
 
 
 def ssh(args):
-    assert "-oStrictHostKeyChecking=yes" in args
-    assert "-oClearAllForwardings=yes" in args
-    assert "-oHostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com" in args
-    assert "-oPubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com,ssh-ed25519" in args
-    assert "-oBatchMode=yes" in args and "-oIdentityAgent=none" in args
-    assert "-oCertificateFile=" + args[args.index("-i") + 1] + "-cert.pub" in args
-    ops = args[args.index("lume@192.0.2.2") + 1:]
-    assert "-T" in args
+    destination = args.index("lume@192.0.2.2")
+    options, ops = args[:destination], args[destination + 1:]
+    alias = next(a.split("=")[1] for a in options if a.startswith("-oHostKeyAlias="))
+    vm = root / "store" / alias.rsplit("-", 1)[0]
+    key = (vm / "host.pub").read_text().strip()
+    assert options[options.index("-F") + 1] == "/dev/null"
+    assert options[options.index("-i") + 1] == str(root / "state/identity")
+    assert "-oStrictHostKeyChecking=yes" in options
+    assert "-oClearAllForwardings=yes" in options
+    assert "-oHostKeyAlgorithms=ssh-ed25519" in options
+    assert "-oPubkeyAcceptedAlgorithms=ssh-ed25519" in options
+    assert "-oBatchMode=yes" in options and "-oIdentityAgent=none" in options
+    assert f"-oKnownHostsCommand=/bin/echo {alias} {key}" in options
+    assert "-T" in options
+    if (root / "ssh-down").exists():
+        sys.exit(1)
     if ops == ["/usr/bin/id", "-un"]:
         print("lume")
-        sys.exit(int((root / "ssh-down").exists()))
-    elif ops[:2] == ["/usr/local/bin/swarm-guest", "check-auto"]:
-        assert "-oHostKeyAlias=" + ops[2] in args
-        print("wrong" if (root / "wrong-binding").exists() else "auto-v1")
+    elif ops[:2] == ["/usr/local/bin/swarm-guest", "check-binding"]:
+        mode, name = ops[2:]
+        assert name == alias
+        binding = root / "state" / (vm / ".swarm-id").read_text() / "binding/identity"
+        assert binding.read_text() == f"{mode} {alias}\n{key}\n"
+        (vm / "management-ssh").write_text(json.dumps(options))
+        print("wrong" if (root / "wrong-binding").exists() else "ready")
     elif ops[:3] == ["/opt/homebrew/opt/python@3.11/bin/python3.11", "-I", "-c"]:
         assert all("fw_fixture" not in arg and "skill-fixture" not in arg for arg in args)
         home = root / "guest"
@@ -37,14 +48,12 @@ def ssh(args):
         os.execve(sys.executable, [sys.executable, "-I", "-c", script, *ops[4:]], {"HOME": str(home)})
     elif ops[:2] == ["/usr/bin/perl", "-e"] and len(ops) == 3:
         assert "-T" in args
-        alias = next(a.split("=")[1] for a in args if a.startswith("-oHostKeyAlias="))
-        vm = root / "store" / alias.rsplit("-", 1)[0]
         home = vm / "home"
         home.mkdir(exist_ok=True, mode=0o700)
         policy = vm / "sshd_config"
         config = (root / "guest-sshd.conf").read_text()
         if (vm / "old-policy").exists():
-            config = config.replace(".ssh/swarm_authorized_keys", "none")
+            config = config.replace("/private/etc/ssh/swarm_management.pub .ssh/authorized_keys", "none")
         policy.write_text(config)
         script, = shlex.split(ops[2])
         script = (script.replace("/Users/lume", str(home))
@@ -97,7 +106,8 @@ def lume(op, name, *args):
         with (path / "config.json").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             share = Path(args[args.index("--shared-dir") + 1].removesuffix(":rw"))
-            (share / "host.pub").write_text((path / "host.pub").read_text().strip() + "\n")
+            if not (share / "host.pub").exists():
+                (share / "host.pub").write_text((path / "host.pub").read_text().strip() + "\n")
             info = dict(pid=os.getpid(), pgid=os.getpgrp(), parent=os.getppid(),
                         fds=inherited, args=args)
             (path / "started").write_text(json.dumps(info))

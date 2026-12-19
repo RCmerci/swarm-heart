@@ -1,9 +1,7 @@
-(copy_files ../identity.ml)
-
 (test
  (name test_identity)
- (modules test_identity identity)
- (libraries str))
+ (modules test_identity)
+ (libraries unix identity))
 
 (rule
  (alias runtest)

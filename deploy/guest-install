@@ -7,136 +7,59 @@ base=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 state=/private/etc/swarm
 config=/private/etc/ssh/sshd_config
 policy=$base/guest-sshd.conf
+management=/private/etc/ssh/swarm_management.pub
 backup=$state/sshd_config.original
 job=/Library/LaunchDaemons/org.swarm-heart.bootstrap.plist
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-[ "$#" = 1 ] || [ "$#" = 3 ] || fail 'usage: guest-install check|image|policy|rollback [--root /Volumes/Data]'
+[ "$#" = 1 ] || fail 'usage: guest-install check|image'
 cd "$base"
-for file in user_ca.pub host_ca.pub guest-bootstrap.plist guest-sshd.conf bin/swarm-guest; do
+for file in identity.pub guest-bootstrap.plist guest-sshd.conf bin/swarm-guest; do
     [ -f "$file" ] && [ ! -L "$file" ] || fail "missing or unsafe $file"
 done
-for file in user_ca.pub host_ca.pub; do
-    awk 'NR != 1 || $1 != "ssh-ed25519" || length($2) != 68 {exit 1} END {if (!NR) exit 1}' "$file" || fail "expected one Ed25519 public key: $file"
-    ssh-keygen -lf "$file" >/dev/null || fail "bad key: $file"
-done
-[ "$(awk '{print $2}' user_ca.pub)" != "$(awk '{print $2}' host_ca.pub)" ] || fail 'distinct CAs required'
+[ "$(wc -c < identity.pub)" -eq 81 ] &&
+    LC_ALL=C grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]{68}$' identity.pub &&
+    ssh-keygen -lf identity.pub >/dev/null || fail 'expected one canonical Ed25519 public key'
 plutil -lint guest-bootstrap.plist >/dev/null
 codesign --verify --strict bin/swarm-guest
 expected=$(/usr/sbin/sshd -G -f "$policy")
-printf '%s\n' "$expected" | awk '
-    NR == FNR {
-        key = tolower($1)
-        if (NF != 2 || key in wanted || key == "include" || key == "match") exit 1
-        wanted[key] = $2
-        next
+printf '%s\n' "$expected" | awk -v management="$management" '
+    BEGIN {
+        wanted["hostkey"] = "/private/etc/swarm/host_ed25519"
+        wanted["hostkeyalgorithms"] = "ssh-ed25519"
+        wanted["allowusers"] = "lume"
+        wanted["permitrootlogin"] = "no"
+        wanted["authenticationmethods"] = "publickey"
+        wanted["pubkeyauthentication"] = "yes"
+        wanted["pubkeyacceptedalgorithms"] = "ssh-ed25519"
+        wanted["authorizedkeysfile"] = management " .ssh/authorized_keys"
+        wanted["authorizedkeyscommand"] = "none"
+        wanted["hostbasedauthentication"] = "no"
+        wanted["passwordauthentication"] = "no"
+        wanted["kbdinteractiveauthentication"] = "no"
+        wanted["permitemptypasswords"] = "no"
+        wanted["usepam"] = "yes"
+        wanted["disableforwarding"] = "yes"
+        wanted["permituserenvironment"] = "no"
+        wanted["permituserrc"] = "no"
     }
-    $1 == "authorizedprincipalsfile" && $2 != "none" { exit 1 }
-    $1 == "authorizedprincipalscommand" { if (NF != 2 || $2 != "none" || command_seen++) exit 1 }
-    $1 in wanted { if (NF != 2 || $2 != wanted[$1] || seen[$1]++) exit 1 }
+    {
+        key = tolower($1)
+        if (NR == FNR && !(key in wanted)) exit 1
+        if (!(key in wanted)) next
+        $1 = ""
+        if (substr($0, 2) != wanted[key] || seen[FILENAME,key]++) exit 1
+    }
     END {
-        cert = "ssh-ed25519-cert-v01@openssh.com"
-        if (wanted["hostkey"] != "/private/etc/swarm/host_ed25519" ||
-            wanted["hostcertificate"] != wanted["hostkey"] "-cert.pub" ||
-            wanted["hostkeyalgorithms"] != cert || wanted["pubkeyacceptedalgorithms"] != cert ",ssh-ed25519" ||
-            wanted["allowusers"] != "lume" || wanted["permitrootlogin"] != "no" || wanted["authenticationmethods"] != "publickey" ||
-            wanted["trustedusercakeys"] != "/private/etc/swarm/user_ca.pub" ||
-            ("authorizedprincipalsfile" in wanted) ||
-            wanted["authorizedkeysfile"] != ".ssh/swarm_authorized_keys" || wanted["authorizedkeyscommand"] != "none" ||
-            ("authorizedprincipalscommand" in wanted) || !command_seen || wanted["passwordauthentication"] != "no" ||
-            wanted["kbdinteractiveauthentication"] != "no" || wanted["disableforwarding"] != "yes") exit 1
-        for (key in wanted) if (!seen[key]) exit 1
+        for (key in wanted) if (!seen[ARGV[1],key] || !seen["-",key]) exit 1
     }
 ' "$policy" - || fail 'unexpected SSH policy'
-check_key_path() {
-    dir=$1/Users/lume/.ssh
-    [ ! -L "$dir" ] && [ ! -L "$dir/swarm_authorized_keys" ] &&
-        [ ! -e "$dir/swarm_authorized_keys" ] || fail 'unexpected SSH key path'
-}
-policy_install() {
-    volume=''
-    if [ "$#" = 3 ]; then
-        [ "$2" = --root ] && [ -d "$3" ] || fail 'expected mounted Data volume'
-        volume=$(cd -P "$3" && pwd -P)
-        case "$volume" in /Volumes/*) ;; *) fail 'expected a mount under /Volumes';; esac
-        [ "$(stat -f %d "$volume")" != "$(stat -f %d "$volume/..")" ] &&
-        [ "$(stat -f %d "$volume")" != "$(stat -f %d /System/Volumes/Data)" ] || fail 'not an independent mount'
-    else
-        [ "$#" = 1 ] || fail 'unexpected arguments'
-        case $(sysctl -n hw.model) in VirtualMac*) ;; *) fail 'VirtualMac only';; esac
-        [ "$(id -u lume)" -gt 0 ] || fail 'missing lume account'
-        if launchctl print system/org.swarm-heart.bootstrap >/dev/null 2>&1; then fail 'bootout bootstrap first'; fi
-    fi
-    state=$volume/private/etc/swarm
-    config=$volume/private/etc/ssh/sshd_config
-    save=$state/pre-ssh-policy
-    for dir in "$volume/" "$volume/private" "$volume/private/etc" "$volume/private/etc/ssh" "$state"; do
-        [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f %u "$dir")" = 0 ] &&
-            [ $((0$(stat -f %Lp "$dir") & 022)) = 0 ] || fail "unsafe directory: $dir"
-    done
-    safe_file() {
-        [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -f %u:%l "$1")" = 0:1 ] &&
-            [ $((0$(stat -f %Lp "$1") & 022)) = 0 ] || fail "unsafe file: $1"
-    }
-    for path in "$config" "$state/sshd.expected" "$state/user_ca.pub" "$state/host_ca.pub"; do safe_file "$path"; done
-    for key in user_ca.pub host_ca.pub; do
-        cmp "$key" "$state/$key" || fail 'CA mismatch'
-    done
-    if [ -n "$volume" ]; then
-        safe_file "$state/mode-unbound"
-        for path in host_ed25519 host_ed25519-cert.pub auto-bound auto-candidate cua26-bound; do
-            [ ! -e "$state/$path" ] && [ ! -L "$state/$path" ] || fail 'registered image'
-        done
-    fi
-    stage=$(mktemp -d "$state/.upgrade.XXXXXXXX")
-    trap 'rm -rf "$stage"' EXIT
-    trap 'exit 1' HUP INT TERM
-    publish() {
-        install -m "$3" "$1" "$stage/next" && mv -f "$stage/next" "$2"
-    }
-    restore() {
-        publish "$save/sshd.expected" "$state/sshd.expected" 0600 &&
-        publish "$save/sshd_config" "$config" 0644
-    }
-    if [ "$1" = rollback ]; then
-        [ ! -L "$save" ] && [ "$(stat -f %u:%Lp "$save")" = 0:700 ] || fail 'invalid backup'
-        for path in sshd_config sshd.expected; do safe_file "$save/$path"; done
-        restore || fail 'restore failed; keep VM isolated'
-        printf '%s\n' 'Previous policy restored. Reboot before use.'
-        return
-    fi
-    check_key_path "$volume"
-    [ ! -e "$save" ] && [ ! -L "$save" ] || fail 'backup already exists'
-    /usr/sbin/sshd -G -f "$config" > "$stage/before"
-    cmp "$stage/before" "$state/sshd.expected" || fail 'sshd.expected drift or incompatible OpenSSH'
-    grep -Fxq 'allowusers lume' "$stage/before" || fail 'expected lume policy'
-    mkdir "$stage/save"
-    cp -p "$config" "$state/sshd.expected" "$stage/save/"
-    mv "$stage/save" "$save"
-    printf '%s\n' "$expected" > "$stage/expected"
-    trap 'trap - EXIT; restore || printf "%s\n" "restore failed: $save" >&2; rm -rf "$stage"; exit 1' EXIT
-    publish "$stage/expected" "$state/sshd.expected" 0600
-    publish "$policy" "$config" 0644
-    /usr/sbin/sshd -G -f "$config" > "$stage/after"
-    cmp "$stage/after" "$state/sshd.expected"
-    if [ -z "$volume" ]; then
-        /usr/sbin/sshd -t
-        /usr/sbin/sshd -T -C user=lume,host=localhost,addr=127.0.0.1 > "$stage/live"
-        cmp "$stage/live" "$state/sshd.expected"
-        rm -f /private/var/run/swarm-heart-restored /private/var/run/swarm-heart-auto
-    fi
-    trap 'rm -rf "$stage"' EXIT
-    printf 'Backup: %s. Reboot before use.\n' "$save"
-}
-case "$1" in
-    policy|rollback) [ "$(id -u)" = 0 ] || fail 'administrator required'; policy_install "$@"; exit 0;;
-esac
-[ "$#" = 1 ] || fail 'unexpected arguments'
 [ "$1" != check ] || exit 0
 [ "$1" = image ] || fail 'usage: guest-install check|image'
 [ "$(id -u)" = 0 ] || fail 'run locally as administrator via sudo'
 case $(sysctl -n hw.model) in VirtualMac*) ;; *) fail 'VirtualMac only';; esac
 [ "$(id -u lume)" -gt 0 ] || fail "missing lume account"
-check_key_path ""
+keys=/Users/lume/.ssh/authorized_keys
+[ ! -L /Users/lume/.ssh ] && [ ! -e "$keys" ] && [ ! -L "$keys" ] || fail 'unexpected SSH key path'
 launchctl print system/com.openssh.sshd >/dev/null || fail 'enable Remote Login first'
 if pids=$(pgrep -x cua-spacesd); then
     for pid in $pids; do
@@ -147,7 +70,7 @@ else
     [ "$?" = 1 ] || fail 'cannot inspect Spacesd'
 fi
 if launchctl print system/org.swarm-heart.sshd >/dev/null 2>&1; then fail 'legacy sshd loaded'; fi
-for path in "$state" "$job" /Library/LaunchDaemons/org.swarm-heart.sshd.plist /usr/local/bin/swarm-guest; do
+for path in "$state" "$job" "$management" /Library/LaunchDaemons/org.swarm-heart.sshd.plist /usr/local/bin/swarm-guest; do
     [ ! -e "$path" ] && [ ! -L "$path" ] || fail "existing installation: $path"
 done
 [ -f "$config" ] && [ ! -L "$config" ] || fail 'unsafe sshd config'
@@ -157,7 +80,7 @@ for dir in /usr/local /usr/local/bin /Library/LaunchDaemons /private/etc/ssh; do
         [ $((0$(stat -f %Lp "$dir") & 022)) = 0 ] || fail "unsafe directory: $dir"
 done
 mkdir -m 0700 "$state"
-install -m 0600 user_ca.pub host_ca.pub "$state/"
+install -o root -g wheel -m 0644 identity.pub "$management"
 : > "$state/mode-unbound"
 cp -p "$config" "$backup"
 install -m 0755 bin/swarm-guest /usr/local/bin/swarm-guest

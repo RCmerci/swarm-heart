@@ -1,5 +1,3 @@
-val host_ca : unit -> string
-
 type scope = Global | Clone of string
 
 val list : scope -> string list

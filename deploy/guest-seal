@@ -3,23 +3,19 @@ set -eu
 umask 077
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH COPYFILE_DISABLE=1
-[ "$#" = 4 ] || { echo 'usage: guest-seal swarm-guest user_ca.pub host_ca.pub output.tar' >&2; exit 1; }
+[ "$#" = 3 ] || { echo 'usage: guest-seal swarm-guest identity.pub output.tar' >&2; exit 1; }
 base=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/bin"
 install -m 0755 "$1" "$stage/bin/swarm-guest"
-install -m 0600 "$2" "$stage/user_ca.pub"
-install -m 0600 "$3" "$stage/host_ca.pub"
+[ -f "$2" ] && [ ! -L "$2" ] || { echo 'expected a public key file' >&2; exit 1; }
+awk 'NR != 1 || $1 != "ssh-ed25519" {exit 1} {print $1, $2}' "$2" > "$stage/identity.pub"
 install -m 0755 "$base/guest-install" "$stage/guest-install"
 for name in guest-bootstrap.plist guest-sshd.conf; do
     install -m 0644 "$base/$name" "$stage/$name"
 done
 sh "$stage/guest-install" check
-for key in user_ca host_ca; do
-    awk '{print $1, $2}' "$stage/$key.pub" > "$stage/public"
-    mv "$stage/public" "$stage/$key.pub"
-done
 set -C
-tar -cf - -C "$stage" bin/swarm-guest guest-install guest-bootstrap.plist guest-sshd.conf host_ca.pub user_ca.pub > "$4"
-shasum -a 256 "$4"
+tar -cf - -C "$stage" bin/swarm-guest guest-install guest-bootstrap.plist guest-sshd.conf identity.pub > "$3"
+shasum -a 256 "$3"

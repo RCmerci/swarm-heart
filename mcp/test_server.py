@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import http.client
+import shlex
 import socket
 import threading
 import sys
@@ -20,6 +21,8 @@ import server
 class Tools(unittest.TestCase):
     key = 'ssh-ed25519 ' + base64.b64encode(b'\0\0\0\x0bssh-ed25519\0\0\0 ' + bytes(range(32))).decode()
     fingerprint = 'SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA'
+    host_key = key[:-1] + 'A'
+    host_fingerprint = 'SHA256:2EUOrw1XFUZWTgcRqooHbjoRSjN6JOHftdVBtEqGoVQ'
 
     def setUp(self):
         self.hosts = server.hosts({'lab': 'lab.local'})
@@ -40,6 +43,21 @@ class Tools(unittest.TestCase):
         self.assertEqual(rpc.call_args.args[1], {'op': 'create', 'name': 'demo', 'blueprint': 'desktop'})
         self.assertFalse(self.call('delete_vm', name='demo', confirm='demo')['isError'])
         self.assertEqual(rpc.call_args.args[1], {'op': 'delete', 'name': 'demo'})
+
+    @patch('server.exchange')
+    def test_reset_vm(self, exchange):
+        for args in ({'name': 'one'}, {'name': 'one', 'confirm': 'two'},
+                     {'name': 'base-image', 'confirm': 'base-image'},
+                     {'name': 'one', 'confirm': 'one', 'blueprint': 'desktop'}):
+            self.assertTrue(self.call('reset_vm', **args)['isError'])
+        exchange.assert_not_called()
+        exchange.return_value = b'{"ok": true, "port": 2201}'
+        reply = self.call('reset_vm', name='one', confirm='one')
+        self.assertFalse(reply['isError'], reply)
+        self.assertEqual(json.loads(reply['content'][0]['text']), {'ok': True, 'port': 2201})
+        self.assertEqual(json.loads(exchange.call_args.args[1]), {'op': 'reset', 'name': 'one'})
+        exchange.return_value = b'{"ok": true}'
+        self.assertTrue(self.call('reset_vm', name='one', confirm='one')['isError'])
 
     @patch('server.exchange')
     def test_vm_ports(self, exchange):
@@ -67,16 +85,16 @@ class Tools(unittest.TestCase):
     @patch('server.exchange')
     def test_authorize_ssh_key(self, exchange):
         key, fingerprint = self.key, self.fingerprint
-        ca = key[:-1] + 'A'
-        reply = {'scope': '*', 'host_ca': ca, 'vms': [
-            {'name': 'one', 'port': 2201, 'status': 'applied', 'ip': '192.0.2.2', 'alias': 'sh-vm-one-' + 'a' * 32 + '.swarm'},
+        reply = {'scope': '*', 'vms': [
+            {'name': 'one', 'port': 2201, 'status': 'applied', 'ip': '192.0.2.2',
+             'alias': 'sh-vm-one-' + 'a' * 32 + '.swarm', 'host_key': self.host_key},
             {'name': 'two', 'port': 2202, 'status': 'pending'}, {'name': 'three', 'port': 2203, 'status': 'failed'},
             {'name': 'four', 'port': 2204, 'status': 'policy_required'}]}
         exchange.return_value = json.dumps(reply).encode()
         result = self.call('authorize_ssh_key', target='*', public_key=key + ' user@mac\n')
         self.assertFalse(result['isError'], result)
         output = json.loads(result['content'][0]['text'])
-        self.assertIn('command', output['vms'][0])
+        self.assertEqual(output['vms'][0].pop('host_key_fingerprint'), self.host_fingerprint)
         command = output['vms'][0].pop('command')
         self.assertEqual(output, dict(reply, fingerprint=fingerprint))
         self.assertNotIn('BatchMode', command)
@@ -87,27 +105,37 @@ class Tools(unittest.TestCase):
         self.assertNotIn('192.0.2.2', command)
         self.assertIn('-oHostKeyAlias=' + reply['vms'][0]['alias'], command)
         self.assertIn('-oForwardAgent=no', command)
-        listed = dict(reply['vms'][0], mode='desktop', state='ready', host_ca=ca, ssh_keys='applied')
+        args = shlex.split(command)
+        self.assertEqual(args[args.index('-F') + 1], '/dev/null')
+        for option in ['-oStrictHostKeyChecking=yes', '-oHostKeyAlgorithms=ssh-ed25519',
+                       '-oPubkeyAcceptedAlgorithms=ssh-ed25519', '-oUserKnownHostsFile=/dev/null',
+                       '-oGlobalKnownHostsFile=/dev/null', '-oVerifyHostKeyDNS=no', '-oUpdateHostKeys=no',
+                       '-oKnownHostsCommand=/bin/echo ' + reply['vms'][0]['alias'] + ' ' + self.host_key]:
+            self.assertIn(option, args)
+        self.assertNotIn('cert', command)
+        listed = dict(reply['vms'][0], mode='desktop', state='ready', ssh_keys='applied')
         del listed['status']
         exchange.return_value = json.dumps({'vms': [listed]}).encode()
         row = json.loads(self.call('list_vms')['content'][0]['text'])['vms'][0]
         self.assertEqual(row.pop('command'), command)
         self.assertEqual(row.pop('ssh_keys'), 'applied')
+        self.assertEqual(row.pop('host_key'), self.host_key)
+        self.assertEqual(row.pop('host_key_fingerprint'), self.host_fingerprint)
         self.assertEqual(set(row), {'name', 'mode', 'state', 'ip', 'port'})
-        for bad in [dict(listed, alias='bad;id'), dict(listed, host_ca=key + ';id'),
+        exchange.return_value = json.dumps({'vms': [listed], 'host_ca': key}).encode()
+        self.assertTrue(self.call('list_vms')['isError'])
+        for bad in [dict(listed, alias='bad;id'), dict(listed, host_ca=key),
                     dict(listed, ssh_keys='unknown'), dict(listed, state='stopped'), dict(listed, port=22)]:
             exchange.return_value = json.dumps({'vms': [bad]}).encode()
             self.assertTrue(self.call('list_vms')['isError'])
-        self.assertIn('StrictHostKeyChecking=yes', command)
-        self.assertIn('@cert-authority ' + reply['vms'][0]['alias'] + ' ' + ca, command)
         self.assertEqual(json.loads(exchange.call_args_list[0].args[1]), {'op': 'authorize', 'target': '*', 'public_key': key})
         empty = dict(reply, vms=[])
         exchange.return_value = json.dumps(empty).encode()
         output = self.call('authorize_ssh_key', target='*', public_key=key)
         self.assertEqual(json.loads(output['content'][0]['text']), dict(empty, fingerprint=fingerprint))
-        exchange.return_value = json.dumps({'host_ca': ca, 'vms': []}).encode()
+        exchange.return_value = json.dumps({'vms': []}).encode()
         self.assertTrue(self.call('authorize_ssh_key', target='*', public_key=key)['isError'])
-        for bad in (dict(reply, scope='current'), dict(reply, host_ca=key + ';id'), {'ok': True},
+        for bad in (dict(reply, scope='current'), dict(reply, host_ca=key), {'ok': True},
                     {'vms': [{'name': 'one', 'status': 'applied'}]},
                     {'vms': [reply['vms'][0], dict(reply['vms'][1], port=2201)]},
                     {'vms': [reply['vms'][0], dict(reply['vms'][1], name='one')]},
@@ -116,14 +144,44 @@ class Tools(unittest.TestCase):
                     {'vms': [dict(reply['vms'][0], port=22)]},
                     {'vms': [{'name': 'one', 'status': 'pending'}]},
                     {'vms': [dict(reply['vms'][0], alias='bad;id')]}):
-            exchange.return_value = json.dumps({'scope': '*', 'host_ca': ca, **bad}).encode()
+            exchange.return_value = json.dumps({'scope': '*', **bad}).encode()
             self.assertTrue(self.call('authorize_ssh_key', target='*', public_key=key)['isError'])
+
+    @patch('server.tailscale_endpoints', new=lambda: {})
+    @patch('server.exchange')
+    def test_reject_invalid_host_keys(self, exchange):
+        vm = dict(name='one', port=2201, ip='192.0.2.2', alias='sh-vm-one-' + 'a' * 32 + '.swarm')
+        bad_keys = [None, [], self.key[:-1], self.key + ' comment', self.key + '\n',
+                    self.key.replace(' ', '  '), self.key + ';id', self.key.replace('ssh-ed25519', 'ssh-rsa')]
+        for fields in [{}, {'host_ca': self.key}, *({'host_key': key} for key in bad_keys)]:
+            with self.subTest(fields=fields):
+                listed = dict(vm, **fields, mode='shared-desktop', state='ready', ssh_keys='failed')
+                exchange.return_value = json.dumps({'vms': [listed]}).encode()
+                self.assertTrue(self.call('list_vms')['isError'])
+                grant = dict(vm, **fields, status='applied')
+                exchange.return_value = json.dumps({'scope': '*', 'vms': [grant]}).encode()
+                for tool in ('authorize_ssh_key', 'revoke_ssh_key'):
+                    self.assertTrue(self.call(tool, target='*', public_key=self.key)['isError'])
+
+    @patch('server.exchange')
+    def test_distinct_host_keys(self, exchange):
+        vms = [dict(name=name, port=2201 + index, ip='192.0.2.2', status='applied',
+                    alias='sh-vm-' + name + '-' + 'a' * 32 + '.swarm', host_key=key)
+               for index, (name, key) in enumerate([('one', self.host_key), ('two', self.key[:-1] + 'B')])]
+        exchange.return_value = json.dumps({'scope': '*', 'vms': vms}).encode()
+        result = self.call('authorize_ssh_key', target='*', public_key=self.key)
+        rows = json.loads(result['content'][0]['text'])['vms']
+        self.assertEqual([row['host_key_fingerprint'] for row in rows],
+                         [self.host_fingerprint, 'SHA256:acS17+K4COo211UrOQdRswD+cYh1zmymV16iOdl+zlY'])
+        for vm, row in zip(vms, rows):
+            self.assertIn('-oKnownHostsCommand=/bin/echo ' + vm['alias'] + ' ' + vm['host_key'],
+                          shlex.split(row['command']))
 
     @patch('server.exchange')
     @patch('server.subprocess.check_output')
     def test_tailscale_command_requires_live_shared_forward(self, cli, exchange):
         shared = dict(name='one', port=2201, ip='192.0.2.2', mode='shared-desktop', state='ready',
-                      alias='sh-vm-one-' + 'a' * 32 + '.swarm', host_ca=self.key, ssh_keys='applied')
+                      alias='sh-vm-one-' + 'a' * 32 + '.swarm', host_key=self.host_key, ssh_keys='applied')
         def listed():
             exchange.return_value = json.dumps({'vms': [shared]}).encode()
             return json.loads(self.call('list_vms')['content'][0]['text'])['vms'][0]
@@ -134,7 +192,7 @@ class Tools(unittest.TestCase):
             cli.side_effect = [json.dumps(item).encode() for item in items]
         responses(status, forward('127.0.0.1:2201'))
         row = listed()
-        self.assertEqual(row['tailscale_command'], row['command'].replace('lab.local', 'lab.tail123.ts.net').replace(' -F /dev/null', ''))
+        self.assertEqual(row['tailscale_command'], row['command'].replace('lab.local', 'lab.tail123.ts.net'))
         responses(status, forward('127.0.0.1:22'))
         self.assertNotIn('tailscale_command', listed())
         cli.side_effect = FileNotFoundError()
@@ -144,7 +202,8 @@ class Tools(unittest.TestCase):
         offline = listed()
         self.assertNotIn('command', offline)
         self.assertNotIn('tailscale_command', offline)
-        self.assertNotIn('host_ca', offline)
+        self.assertEqual(offline['host_key'], self.host_key)
+        self.assertEqual(offline['host_key_fingerprint'], self.host_fingerprint)
         responses(status, forward('127.0.0.1:2201'))
         shared['ssh_keys'] = 'applied'
         shared['mode'] = 'desktop'
@@ -180,9 +239,9 @@ class Tools(unittest.TestCase):
     @patch('server.exchange')
     def test_scoped_ssh_changes(self, exchange):
         applied = {'name': 'one', 'port': 2201, 'status': 'applied', 'ip': '192.0.2.2',
-                   'alias': 'sh-vm-one-' + 'a' * 32 + '.swarm'}
+                   'alias': 'sh-vm-one-' + 'a' * 32 + '.swarm', 'host_key': self.host_key}
         pending = {'name': 'two', 'port': 2202, 'status': 'pending'}
-        reply = {'scope': 'one', 'host_ca': self.key[:-1] + 'A', 'vms': [applied]}
+        reply = {'scope': 'one', 'vms': [applied]}
         for op in ('authorize', 'revoke'):
             tool = op + '_ssh_key'
             exchange.return_value = json.dumps(reply).encode()
@@ -191,6 +250,7 @@ class Tools(unittest.TestCase):
             self.assertEqual(json.loads(exchange.call_args.args[1]),
                              {'op': op, 'target': 'one', 'public_key': self.key})
             output = json.loads(result['content'][0]['text'])
+            self.assertEqual(output['vms'][0].pop('host_key_fingerprint'), self.host_fingerprint)
             if op == 'authorize':
                 self.assertIn('-p 2201 ', output['vms'][0].pop('command'))
             self.assertEqual(output, dict(reply, fingerprint=self.fingerprint))
@@ -201,7 +261,9 @@ class Tools(unittest.TestCase):
             self.assertEqual(json.loads(exchange.call_args.args[1]),
                              {'op': op, 'target': '*', 'public_key': self.key})
             if op == 'revoke':
-                self.assertEqual(json.loads(result['content'][0]['text']), dict(fleet, fingerprint=self.fingerprint))
+                output = json.loads(result['content'][0]['text'])
+                self.assertEqual(output['vms'][0].pop('host_key_fingerprint'), self.host_fingerprint)
+                self.assertEqual(output, dict(fleet, fingerprint=self.fingerprint))
             for bad in (dict(reply, scope='*'), dict(reply, vms=[]), dict(reply, vms=[pending]),
                         dict(reply, vms=[applied, pending]), dict(reply, vms=[applied, applied]),
                         dict(reply, extra='secret')):
@@ -438,13 +500,14 @@ class Transport(unittest.TestCase):
         tools = self.request(200, b'{"jsonrpc":"2.0","method":"tools/list","id":5}')
         entries = {tool['name']: tool for tool in json.loads(tools)['result']['tools']}
         self.assertEqual(set(entries), {'list_hosts', 'list_blueprints', 'list_vms', 'create_vm',
-                                        'start_vm', 'stop_vm', 'delete_vm', 'authorize_ssh_key',
+                                        'start_vm', 'stop_vm', 'reset_vm', 'delete_vm', 'authorize_ssh_key',
                                         'revoke_ssh_key', 'list_ssh_keys', 'set_secret', 'list_secrets',
                                         'get_secret', 'delete_secret'})
         secret_schema = entries['set_secret']['inputSchema']
         self.assertEqual(secret_schema['required'], ['host', 'name', 'description', 'value'])
         self.assertTrue(re.fullmatch(secret_schema['properties']['name']['pattern'], 'CI_TOKEN'))
         self.assertIn('confirm', entries['delete_secret']['inputSchema']['required'])
+        self.assertEqual(entries['reset_vm']['inputSchema']['required'], ['host', 'name', 'confirm'])
         for tool in ('authorize_ssh_key', 'revoke_ssh_key', 'list_ssh_keys'):
             schema = entries[tool]['inputSchema']
             keys = ['host', 'target'] if tool == 'list_ssh_keys' else ['host', 'target', 'public_key']

@@ -1,34 +1,5 @@
 open Command
 
-let validate key =
-  let invalid = "invalid SSH public key" in
-  check
-    (String.length key = 80 && String.starts_with ~prefix:"ssh-ed25519 " key)
-    invalid;
-  let blob = String.sub key 12 68 in
-  match Base64.decode blob with
-  | Ok data
-    when String.length data = 51
-         && String.starts_with
-              ~prefix:"\000\000\000\011ssh-ed25519\000\000\000\032" data
-         && Base64.encode_exn data = blob ->
-      ()
-  | _ -> fail invalid
-
-let host_ca () =
-  let path = Config.root ^ "/host_ca" in
-  Enrollment.check_file ~secret:true path;
-  let public =
-    run ~timeout:3. "invalid host CA"
-      [ "ssh-keygen"; "-y"; "-P"; ""; "-f"; path ]
-  in
-  match String.split_on_char ' ' public with
-  | algorithm :: blob :: _ ->
-      let key = algorithm ^ " " ^ blob in
-      validate key;
-      key
-  | _ -> fail "invalid host CA"
-
 type scope = Global | Clone of string
 
 let registry scope =
@@ -53,7 +24,7 @@ let read scope =
                stat.st_uid = Unix.geteuid () && stat.st_perm land 0o077 = 0 &&
                stat.st_size <= limit * 81) "unsafe SSH key registry";
         let keys = In_channel.input_lines channel in
-        List.iter validate keys;
+        List.iter Enrollment.validate keys;
         check (List.length keys <= limit && List.length (List.sort_uniq compare keys) = List.length keys)
           "invalid SSH key registry";
         Some keys)
@@ -61,7 +32,7 @@ let read scope =
 let list scope = Option.value (read scope) ~default:[]
 
 let update ~persist ~clones scope op key =
-  validate key;
+  Enrollment.validate key;
   let previous = read scope in
   let keys = Option.value previous ~default:[] in
   let next = match op with
@@ -82,7 +53,6 @@ let update ~persist ~clones scope op key =
 let remove id =
   try Unix.unlink (registry (Clone id)) with Unix.Unix_error (Unix.ENOENT, _, _) -> ()
 
-(* Run as lume over the existing certificate-verified SSH connection. *)
 let install_script =
   {|
 use strict;
@@ -95,13 +65,13 @@ open my $policy, "-|", "/usr/sbin/sshd", "-G" or die;
 my %settings;
 while (<$policy>) { chomp; my ($name, $value) = split / /, $_, 2; $settings{$name} = $value }
 close $policy or die;
-unless ($settings{authorizedkeysfile} eq ".ssh/swarm_authorized_keys" &&
-        $settings{pubkeyacceptedalgorithms} eq 'ssh-ed25519-cert-v01@openssh.com,ssh-ed25519') {
+unless ($settings{authorizedkeysfile} eq "/private/etc/ssh/swarm_management.pub .ssh/authorized_keys" &&
+        $settings{pubkeyacceptedalgorithms} eq 'ssh-ed25519') {
     print "policy_required\n";
     exit 0;
 }
 my $dir = "$home/.ssh";
-my $path = "$dir/swarm_authorized_keys";
+my $path = "$dir/authorized_keys";
 for my $directory ($home, $dir) {
     mkdir $directory, 0700 if $directory eq $dir && !lstat $directory;
     my @s = lstat $directory;

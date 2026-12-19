@@ -1,5 +1,7 @@
-# 可选 Spacesd
+# Optional Spacesd
 
-不要求移除 Spacesd。它独立于 SSH 初始化；仅允许在 Guest 本地回环 127.0.0.1:3211 监听，启用令牌认证，不发布到桥接网，不做端口转发。用管理员权限执行 lsof -nP -iTCP:3211 -sTCP:LISTEN，重启后再次核对。若出现通配地址或非回环地址，禁止上线，先修正母盘的启动配置。无需修改 TCC。
+Configure Spacesd independently of SSH bootstrap. Require token authentication and bind only to `127.0.0.1:3211` inside the Guest.
+Keep the port off the bridged network and disable port forwarding.
 
-新盘使用 auto 或 desktop 蓝图。原有 cua26-v1 注册继续使用原签名模式和原生显示，Host 仅检查证书 SSH，不再检查桌面会话或请求密码。
+Run `sudo lsof -nP -iTCP:3211 -sTCP:LISTEN` before and after reboot.
+If any listener uses a wildcard or non-loopback address, fix the source image before deployment. Leave TCC unchanged.

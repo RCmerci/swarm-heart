@@ -8,5 +8,4 @@ depends: [
   "yojson" {>= "2.0"}
   "yaml" {>= "3.0"}
   "base64" {>= "3.5"}
-  "digestif" {>= "1.2"}
 ]

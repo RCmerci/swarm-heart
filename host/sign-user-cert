@@ -1,9 +1,0 @@
-#!/bin/sh
-set -eu
-
-if [ "$#" -ne 2 ] || [ "${2%.pub}" = "$2" ]; then
-    echo "Usage: $0 USER_CA IDENTITY.pub" >&2
-    exit 2
-fi
-
-exec ssh-keygen -s "$1" -I swarm-host -n lume -V always:forever -- "$2"

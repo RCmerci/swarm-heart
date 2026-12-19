@@ -3,7 +3,7 @@
  (public_name swarm-host)
  (package swarm_heart)
  (foreign_stubs (language c) (names safe_open vm_spawn ssh_interface))
- (libraries unix threads yojson yaml base64 digestif))
+ (libraries unix threads yojson yaml base64))
 
 (rule
  (action
@@ -27,4 +27,12 @@
    (progn
     (echo "let script = {py|")
     (cat secret_install.py)
+    (echo "|py}")))))
+
+(rule
+ (action
+  (with-stdout-to reset_disk.ml
+   (progn
+    (echo "let script = {py|")
+    (cat reset_disk.py)
     (echo "|py}")))))

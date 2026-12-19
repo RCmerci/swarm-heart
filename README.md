@@ -10,7 +10,7 @@ Host and Guest require macOS, C tools, OCaml 5.1+ and Dune 3.16+. The endpoint u
     dune build @all
     dune runtest
 
-Follow the [Guest](guest/README.md) and [Host](host/README.md) instructions for sealing, Lume, CA, blueprints and daemon setup. Configure [Pi login](host/README.md#one-time-pi-login), [Devin login](host/README.md#one-time-devin-login) and [Cua MCP](deploy/cua-local.md) independently.
+Follow the [Guest](guest/README.md) and [Host](host/README.md) instructions for the management key, sealing, Lume, blueprints and daemon setup. Configure [Pi login](host/README.md#one-time-pi-login), [Devin login](host/README.md#one-time-devin-login) and [Cua MCP](deploy/cua-local.md) independently.
 
 VMs start with Lume NAT. To check that a Guest can reach Google through the Host TUN, follow the [NAT verification steps](host/README.md#verify-nat-and-the-host-tun).
 
@@ -43,6 +43,8 @@ Edit the file before deployment. The [example](config.example.json) restricts LA
 On the Host, run `python3 swarm_config.py check-image` to compare the profile with the sealed Lume image. Clones inherit their resources from the image. Editing the profile leaves existing disks and VM settings unchanged. Use `python3 swarm_config.py get image` to inspect the local inventory.
 
 ## Production endpoint
+
+Deploy the Host, MCP server and newly sealed Guest images together. Existing certificate-based Guests cannot enroll with this release. Back up their data before replacing them. The MCP endpoint still requires HTTPS.
 
 The LAN services check the local destination of each connection against the configured interface's current IPv4 address. A wildcard listener in `lsof` is expected. After a DHCP change, reconnect by hostname once DNS updates. Shared desktops also accept loopback connections from the Host Tailscale service.
 
@@ -125,16 +127,18 @@ python3 -B acceptance/codex_http.py --authorize-ssh
 
 For a different identity, append its `.pub` path. The check uses batch mode and expects `id -un` to return `lume`. Load encrypted keys into your local SSH agent first, or use the printed interactive command to enter the passphrase locally. The check exits with an error for a blocked policy, a failed installation or an unsuccessful login. Pending VMs can finish later.
 
-The result includes the public key's SHA256 fingerprint, `scope: "*"`, the public Host CA and one row per registered VM. The Host saves the grant even with no VMs. Repeating the same grant retries installation without duplicating the key.
+The result includes the client's SHA256 fingerprint, `scope: "*"` and one row per registered VM. Each applied row includes the VM's `host_key` and `host_key_fingerprint`. The Host saves the grant even with no VMs. Repeating the same grant retries installation without duplicating the key.
 
 | Status | Meaning |
 | --- | --- |
 | `applied` | The Guest installed the key. Use the returned `command` to authenticate as `lume`. |
 | `pending` | The Host will sync the key when the VM becomes ready. |
-| `policy_required` | An administrator must update the [Guest SSH policy](guest/README.md#install-the-ssh-policy-on-an-existing-guest) and retry. Check the source image for future clones too. |
+| `policy_required` | Verify the [Guest SSH policy](guest/README.md) and the source image before retrying. |
 | `failed` | Check VM ownership, network, SSH and file permissions. The Host processes other VMs independently. |
 
-For subsequent logins, call `list_vms` and copy the ready VM's `command`. Check `ssh_keys` for the last sync status. `unconfigured` means this Host has no key registry. A ready Guest can still require a certificate. The command pins the clone's certificate alias and Host CA without editing local SSH settings. It connects directly to the mapped port on the configured LAN hostname. The `ip` field is private to the NAT network. No Host login is needed.
+For subsequent logins, call `list_vms` and copy the ready VM's `command`. Check `ssh_keys` for the last sync status. `unconfigured` means this Host has no key registry. The command uses only the Ed25519 key in the authenticated MCP response. It ignores local SSH configuration and leaves `known_hosts` unchanged. It connects directly to the mapped port on the configured LAN hostname. The `ip` field is private to the NAT network. No Host login is needed.
+
+For a client that implements SSH directly, read `host_key` and `host_key_fingerprint` from the ready VM row over the trusted MCP connection. Check the server's Ed25519 key against that exact key during the SSH handshake. Stop on any mismatch. Keep the user's private key on the device.
 
 The port stays assigned across stops, restarts and IP changes. After deletion the Host can reuse it. Get a fresh command for a replacement VM, which has its own identity and receives the registered keys automatically.
 
@@ -142,19 +146,21 @@ Anyone with the MCP token can grant persistent access to current and future VMs,
 
 ## Separate lifecycle verification (mutates VMs)
 
-Run this check from the LAN so the raw TCP checks can reach the configured LAN hostname. Expect the configured Host ID and the desktop blueprint. Anonymous POST must return 401; authenticated GET /mcp returns 405 and GET / returns 404. With permission to create and delete a temporary desktop, run the following and wait for both ready states and inventory restoration:
+Run this check from the LAN so the raw TCP checks can reach the configured LAN hostname. Expect the configured Host ID and the desktop blueprint. Anonymous POST must return 401; authenticated GET /mcp returns 405 and GET / returns 404. With permission to create, reset and delete a temporary desktop, run the lifecycle check. Wait for both ready states and inventory restoration.
 
     python3 acceptance/codex_http.py --lifecycle
 
 ## Operations
 
-Use list_hosts, list_blueprints and list_vms to inspect the fleet. create_vm defaults to desktop (direct Host RPC still defaults to auto). Names use 1–48 lowercase ASCII letters, digits or internal hyphens. Poll list_vms after create_vm or start_vm. Ready means SSH is available, not that Devin has signed in. Use the direct SSH command in the ready VM's row. Use stop_vm to stop a clone. Obtain approval before delete_vm and repeat the exact name in confirm.
+Use list_hosts, list_blueprints and list_vms to inspect the fleet. create_vm defaults to desktop (direct Host RPC still defaults to auto). Names use 1–48 lowercase ASCII letters, digits or internal hyphens. Poll list_vms after create_vm or start_vm. Ready means SSH is available, not that Devin has signed in. Use the direct SSH command in the ready VM's row. Use stop_vm to stop a clone. Obtain approval before `reset_vm` or `delete_vm` and repeat the exact name in `confirm`.
 
-The stateless endpoint accepts one JSON-RPC message per POST, with Content-Length and application/json. Notifications return empty 202. Supported versions: 2025-03-26, 2025-06-18 and 2025-11-25. The Host header must match the listener’s configured hostname and port 8443. An Origin header must match the HTTPS origin. Limits: eight active connections, 8 s socket timeout, 12 s HTTP read deadline, 64 KiB body/RPC output/JSON response, 50 s RPC deadline. Excess connections close. After interruption or timeout inspect inventory before retrying; the daemon may still finish a mutation. If acceptance is interrupted, reconcile only its printed temporary name.
+`reset_vm(host="logseq1", name="demo", confirm="demo")` permanently replaces the disk with a fresh copy of the current image named in the VM registration. This erases local data, software changes, manual SSH settings and login sessions. The VM keeps its SSH host key, alias, port and managed access grants. An active VM restarts. Wait for `list_vms` to report `ready` and check `ssh_keys` before reconnecting with the same command. A stopped VM stays stopped.
+
+The stateless endpoint accepts one JSON-RPC message per POST, with Content-Length and application/json. Notifications return empty 202. Supported versions: 2025-03-26, 2025-06-18 and 2025-11-25. The Host header must match the listener’s configured hostname and port 8443. An Origin header must match the HTTPS origin. Limits: eight active connections, 8 s socket timeout, 12 s HTTP read deadline, 64 KiB body/RPC output/JSON response, 50 s RPC deadline (300 s for disk reset). Excess connections close. After interruption or timeout inspect inventory before retrying; the daemon may still finish a mutation. If acceptance is interrupted, reconcile only its printed temporary name.
 
 ## Rollback
 
-On the Host, run the following and verify port 8443 is no longer listening. Move only the MCP plist out of LaunchAgents to prevent login restart. Leave the Host daemon, CA, Guest, base image and VM data untouched.
+On the Host, run the following and verify port 8443 is no longer listening. Move only the MCP plist out of LaunchAgents to prevent login restart. Leave the Host daemon, management key, Guest, base image and VM data untouched.
 
     launchctl bootout gui/$(id -u)/org.swarm-heart.mcp
 

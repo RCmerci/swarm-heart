@@ -1,6 +1,6 @@
 # swarm-host
 
-Run the daemon and RPC client as the same non-root macOS user. Install OCaml 5, Dune ≥3.16, unix, threads, yojson, yaml, mirage-crypto ≥1.0, base64 and digestif. Put [Lume 0.11.0](https://github.com/trycua/cua/releases/tag/lume-v0.11.0) and OpenSSH on a trusted PATH. Build from the repository root.
+Run the daemon and RPC client as the same non-root macOS user. Install OCaml 5, Dune ≥3.16, unix, threads, yojson, yaml and base64. Put [Lume 0.11.0](https://github.com/trycua/cua/releases/tag/lume-v0.11.0) and OpenSSH on a trusted PATH. Build from the repository root.
 
 ```sh
 dune build host/swarm_host.exe
@@ -15,27 +15,16 @@ _build/default/host/swarm_host.exe daemon
 ## 启动前配置
 
 1. Prepare the shared `base-image` from the supplied blueprints under the daemon account. A blueprint may name another sealed local image. The source must be stopped with no saved state, run lock or clone marker. Each blueprint requires `image` and `network: nat`. Allow Host-to-Guest TCP 22 on the private network. Legacy `credentialRef` values are syntax-checked and ignored. Names use 1–48 lowercase ASCII letters, digits or internal hyphens. The `sh-vm-` image prefix is reserved for clones.
-2. Follow the [Guest image instructions](../guest/README.md). Use an Apple Silicon Host running macOS 14 or later with support for the selected Guest and IPSW. Install the independent User CA and production Host CA public keys. Verify the blueprint, image source and NAT connectivity. Protect these paths against writes by other users.
-3. 使用独立的 Ed25519 Host CA。下列示例仅用于全新目录，不要覆盖已有密钥。Host CA 和客户端 identity 供 daemon 非交互使用。User CA 私钥在独立可信签发端保存。
+2. On the Apple Silicon Host, create one management key under the daemon account. Use an empty destination and protect the private key. The daemon must be able to read it without a passphrase.
 
 ```sh
 umask 077
 mkdir -p "$SWARM_HOST_DIR"
-ssh-keygen -t ed25519 -N '' -f "$SWARM_HOST_DIR/host_ca"
-ssh-keygen -t ed25519 -N '' -f "$SWARM_HOST_DIR/identity"
-awk '{print "@cert-authority sh-vm-*.swarm",$1,$2}' "$SWARM_HOST_DIR/host_ca.pub" > "$SWARM_HOST_DIR/known_hosts"
+ssh-keygen -t ed25519 -N '' -C '' -f "$SWARM_HOST_DIR/identity"
+ssh-keygen -lf "$SWARM_HOST_DIR/identity.pub"
 ```
 
-On a separate trusted signing machine, use the **User CA** whose public key is installed in the Guest image. Keep its private key off the Host and out of the daemon. Transfer only `identity.pub` from the Host, verify its fingerprint, then run the standalone script from the repository root.
-
-```sh
-host/sign-user-cert /secure/user_ca identity.pub
-ssh-keygen -Lf identity-cert.pub
-```
-
-Check for a user certificate with key ID `swarm-host`, the single principal `lume`, the expected User CA fingerprint and `Valid: forever`. Return only `identity-cert.pub` to `$SWARM_HOST_DIR`. Replace any old root or short-lived user certificate once using the same procedure. The daemon only signs VM host certificates.
-
-Neither certificate expires. Protect the private keys and remove trust in compromised keys promptly. Issuing a replacement alone leaves the previous certificate valid.
+3. Follow the [Guest image instructions](../guest/README.md) on a supported macOS 14 or later Host. Seal the image with only `identity.pub`. Verify the fingerprint before installation. Every clone accepts this key for management as `lume`. Replacing the private key on the Host alone would cut off management access.
 
 ## Blueprint cutover
 
@@ -81,7 +70,7 @@ The default is VM-only. Add `devinAuth: true` only to the trusted Host copies of
 
 [Devin Auth](https://docs.devin.ai/cli/enterprise/devin-auth) documents copying the complete credentials file between your own machines. Use the same CLI version on both ends (tested with 3000.17.20). The daemon needs `devin` on its trusted PATH and an owner-only, single-link regular file at `${XDG_DATA_HOME:-$HOME/.local/share}/devin/credentials.toml` (mode 0600, at most 64 KiB). The Guest uses `/opt/homebrew/bin/devin` and a data directory under `/Users/lume`.
 
-Only new registrations capture the opt-in. After enrollment and certificate SSH checks, the Host consumes the pending flag in the snapshot and checks the current blueprint again. It probes the Guest before sending anything. It preserves any existing destination. On a signed-out clone with no file, SSH carries the file on standard input to a private staging directory. The Guest checks login there, publishes by exclusive hard link and verifies the final login. MCP configuration stays untouched. No agent, daemon or terminal multiplexer is started.
+Only new registrations capture the opt-in. After enrollment and SSH host key verification, the Host consumes the pending flag in the snapshot and checks the current blueprint again. It probes the Guest before sending anything. It preserves any existing destination. On a signed-out clone with no file, SSH carries the file on standard input to a private staging directory. The Guest checks login there, publishes by exclusive hard link and verifies the final login. MCP configuration stays untouched. No agent, daemon or terminal multiplexer is started.
 
 For each new `desktop` login, the Host reads `$SWARM_HOST_DIR/devin/config.json` (normally `~/.swarm-heart/devin/config.json`). The Host's personal Devin settings stay private. To install the [default template](../deploy/devin/config.json) on a fresh Host, run the following from the repository root.
 
@@ -103,7 +92,7 @@ The template selects `agent.model` = `"swe-2-1-high"`, `permission_mode` = `"dan
 devin auth login --force-manual-token-flow --process-model in-process
 ```
 
-To disable future grants, remove the option from both deployed blueprints. Before rolling back the binary, check for pending grants in registrations and allow their consumption before restoring the previous release. Restore the saved VM-only blueprints and executable by atomic rename, then restart the Host LaunchAgent as described below. Leave running VMs, CA files and registration identities intact. Rolling back the Host leaves existing Guest logins in place. Use `devin auth logout --process-model in-process` inside an individual Guest if you also intend to sign it out.
+To disable future grants, remove the option from both deployed blueprints. Before rolling back the binary, check for pending grants in registrations and allow their consumption before restoring the previous release. Restore the saved VM-only blueprints and executable by atomic rename, then restart the Host LaunchAgent as described below. Leave running VMs, management keys and registration identities intact. Rolling back the Host leaves existing Guest logins in place. Use `devin auth logout --process-model in-process` inside an individual Guest if you also intend to sign it out.
 
 ### Service upgrades
 
@@ -115,7 +104,7 @@ For subsequent upgrades, stage the new binary on the same volume and replace it 
 
 ### Local lifecycle tests
 
-Run `dune runtest host` for the isolated RPC suite. It uses temporary Ed25519 keys and real `ssh-keygen` to test both signers, cache replacement and repeated publication. To exercise the real per-user launchd domain from a logged-in macOS session, run the following from the repository root.
+Run `dune runtest host` for the isolated RPC suite. It runs OpenSSH with temporary Ed25519 keys to check Host and client logins, rejection of a changed host key, and continued management access after client revocation. To exercise the real per-user launchd domain from a logged-in macOS session, run the following from the repository root.
 
 ```sh
 dune build host/swarm_host.exe
@@ -126,7 +115,7 @@ The test bootstraps a uniquely named temporary LaunchAgent with a private socket
 
 ## Desktop blueprint
 
-`desktop.yaml` uses `gui: true` and `--display native`. VNC stays disabled. After launch the Host monitors enrollment, running state, strict certificate SSH and clone identity. `ready` means SSH is available, not that the desktop is unlocked. The Host neither sets a desktop password nor requests screen access.
+`desktop.yaml` uses `gui: true` and `--display native`. VNC stays disabled. After launch the Host monitors enrollment, running state, SSH host key and clone binding. `ready` means SSH is available, not that the desktop is unlocked. The Host neither sets a desktop password nor requests screen access.
 
 ## Lume 运行约定
 
@@ -136,7 +125,7 @@ The test bootstraps a uniquely named temporary LaunchAgent with a private socket
 
 Run Lume in the foreground with `--network nat --vnc disabled`. Headless guests use `--no-display`. Desktop guests use the native window in an existing Host GUI session without automatic login.
 
-The Host checks the clone directory, ownership marker, Lume name, storage, OS, saved state and run lock before resolving an address. It uses a valid IPv4 `ipAddress` from the current `lume get --format json` result. If Lume has no valid address yet, the monitor retries. The Host verifies the Guest SSH certificate and readiness before reporting the IP.
+The Host checks the clone directory, ownership marker, Lume name, storage, OS, saved state and run lock before resolving an address. It uses a valid IPv4 `ipAddress` from the current `lume get --format json` result. If Lume has no valid address yet, the monitor retries. The Host verifies the Guest SSH host key and boot receipt before reporting the IP.
 
 ### Verify NAT and the Host TUN
 
@@ -163,11 +152,9 @@ When a registration with a generation ID lacks a snapshot, the Host saves a matc
 
 Blueprints and snapshots containing `bridge` are invalid. Retire bridged clones with the previous daemon before deploying the NAT release. The new daemon skips invalid registrations.
 
-每次 clone 生成新 ID。只有 `$SWARM_HOST_DIR/<id>/exchange` 通过 `--shared-dir <绝对路径>:rw` 挂给对应克隆。目录必须为当前用户所有、0700，使用无符号链接的绝对路径。状态目录路径仅用 ASCII 字母、数字、点、斜线、下划线和短横线。不要共享整个状态目录。
+Each clone gets two private directories under `$SWARM_HOST_DIR/<id>`. Lume mounts `exchange` read-write and `binding` read-only. Never share the parent directory. Both directories must belong to the daemon user with mode 0700.
 
-The Host pins the first Ed25519 public key and signs it outside the exchange with the Host CA. The only principal is `sh-vm-<name>-<id>.swarm`. The key ID is the alias prefixed with `auto-v1:` for auto mode and `cua26-v1:` for legacy Cua mode; otherwise it is the plain alias. The Guest supplies only the public key. A different key requires a new clone.
-
-The next publication replaces any short-lived VM certificate with one valid forever. The Host checks the cached certificate's signature, signing CA, pinned key fingerprint, principal, mode and validity before reuse. File age has no effect. A missing or changed exchange copy is restored from the verified cache. Inspect it with `ssh-keygen -Lf "$SWARM_HOST_DIR/<id>/host-cert.pub"`.
+The Guest publishes its Ed25519 public key in `exchange/host.pub`. The Host pins that first key in `binding/identity` with the clone mode and the alias `sh-vm-<name>-<id>.swarm`. It refuses a replacement key. The Guest compares the binding with its own key and records the binding on its disk. The Host verifies the pinned key through OpenSSH and checks the Guest's boot receipt before initialization or forwarding.
 
 Recreating a clone with the same name generates a new ID. After deletion, verify the VM is stopped before cleaning up its old ID directory. Registrations from the retired backend grant no access. Use a fresh state directory and recreate the clones without copying registrations or editing identities.
 
@@ -179,20 +166,20 @@ Install the built executable at `~/.local/bin/swarm-host` and the trusted bluepr
 
 The generated Host LaunchAgent sets `SWARM_SSH_INTERFACE` from `lan_interface`. The default is `lo0` for local access. The daemon checks the local destination of each connection against the current IPv4 address of that interface. While the interface has no IPv4 address, the ports stay reserved and connections close without reaching a Guest.
 
-Connect with `ssh -p <port> lume@<lan_hostname>` after verifying the Guest identity, or use the certificate-checked command from `list_vms`. When the Host receives a new DHCP lease, reconnect by hostname using the same port. Existing TCP sessions may disconnect.
+Use the SSH command from the authenticated `list_vms` response. It pins the host key for that clone. When the Host receives a new DHCP lease, reconnect by hostname using the same port. Existing TCP sessions may disconnect.
 
 The Host reserves an available TCP port from 2201 through 2299 for each clone. It stores the number at `$SWARM_HOST_DIR/<id>/ssh-port` outside the Guest exchange. A stopped VM keeps its reservation. The daemon restores recorded reservations before assigning new ports. If another process owns a recorded port, resolve the conflict and restart the daemon. Check `list_vms` for the VM state and port.
 
 Only a ready VM receives traffic. The daemon runs the macOS system tool `/usr/bin/nc` for each connection to TCP 22 at the verified Guest address. It permits up to eight simultaneous connections per VM. It closes additional connections and rejects traffic while the VM is offline. A stop or address change closes existing sessions. The next successful readiness check enables forwarding to the current address. Deleting the VM releases the reservation.
 
-The RPC and MCP results for create, start, and stop include `port` alongside `ok`. The list and key authorization results include `port` on each VM. A successful delete returns `{"ok":true}`.
+The RPC and MCP results for create, start, stop, and reset include `port` alongside `ok`. The list and key authorization results include `port` on each VM. A successful delete returns `{"ok":true}`.
 
 ## Guest SSH grants
 
-The client authenticates directly to the Guest on the mapped port. The generated command uses the clone's certificate alias and the public Host CA.
+The client authenticates directly to the Guest on the mapped port. The generated command uses the clone alias and its pinned Ed25519 public key.
 
 Use the private RPC with an explicit target. MCP strips the client key comment.
-The Host sends the public key set over its certificate-verified SSH connection.
+The Host sends the public key set over its SSH connection to the verified Guest.
 
 ```json
 {"op":"authorize","target":"team","public_key":"ssh-ed25519 <base64>"}
@@ -212,7 +199,7 @@ The Host writes each registry atomically with mode 0600.
 A key cannot have both a global and a scoped grant.
 Query each scope separately to audit access.
 
-The Host owns the complete `/Users/lume/.ssh/swarm_authorized_keys` file.
+The Host manages the entire `/Users/lume/.ssh/authorized_keys` file. The separate root-owned `/private/etc/ssh/swarm_management.pub` keeps management access independent of user grants.
 It syncs the combined set when a Guest becomes ready and after each change.
 Offline VMs keep their old file until the next sync.
 Check for `applied` after a restart. For `policy_required`, update the Guest SSH policy.
@@ -233,6 +220,7 @@ rpc '{"op":"blueprints"}'
 rpc '{"op":"create","name":"demo","blueprint":"auto"}'
 rpc '{"op":"list"}'
 rpc '{"op":"stop","name":"demo"}'
+rpc '{"op":"reset","name":"demo"}'
 rpc '{"op":"start","name":"demo"}'
 rpc '{"op":"delete","name":"demo"}'
 ```
@@ -241,6 +229,14 @@ MCP 默认显式选择 `desktop`。直接调用 Host RPC 时可以在 `create` �
 
 `auto.yaml` sets `gui: false`. Only new `auto` clones receive the `auto-v1` registration and start with `--no-display`. SSH checks, enrollment and recovery retry asynchronously. A successful create does not imply readiness. Existing records retain their original blueprint name. Only `mode=desktop` indicates a desktop. `auto` and the historical `terminal` mode provide terminal access.
 
-With the supplied files, `blueprints` returns `{"blueprints":["auto","desktop"]}`. Ready `list` rows include `port`, `ip`, `alias`, `host_ca` and the latest `ssh_keys` status. MCP uses the alias and CA to build the direct SSH command. The IP is empty until ready. Four workers handle requests of up to 4096 bytes with a five-second read timeout. The Host manages up to 32 VMs. Concurrent changes return `busy`. A failed operation can leave a running VM in `failed`. Fix the configuration before stopping and starting it again. Deletion stops the VM first.
+With the supplied files, `blueprints` returns `{"blueprints":["auto","desktop"]}`. Ready `list` rows include `port`, `ip`, `alias`, `host_key` and the latest `ssh_keys` status. MCP computes `host_key_fingerprint` and builds the direct SSH command with that key. The IP is empty until ready. Four workers handle requests of up to 4096 bytes with a five-second read timeout. The Host manages up to 32 VMs. Concurrent changes return `busy`. A failed operation can leave a running VM in `failed`. Fix the configuration before stopping and starting it again. Deletion stops the VM first.
+
+### Disk reset
+
+Use `reset` only with explicit approval to discard the guest disk. The Host requires an enrolled VM and a stopped, sealed macOS image with the same disk capacity and management public key. It locks both configurations, mounts the old APFS Data volume read-only and checks the SSH host key against the enrollment pin. It writes the key pair to a private copy of the image, detaches the volumes and atomically replaces `disk.img`. The Host keeps the VM registration, config, NVRAM, SSH host key, forwarding port and managed grants. Consumed one-time logins stay consumed.
+
+If staging fails, the original disk stays in place and the Host attempts to resume a previously running guest. If startup fails after replacement, the fresh disk is already installed. Inspect `list` before retrying. A reset preserves the old key, so use deletion and a new VM when a new SSH identity is required.
+
+### Ownership
 
 The daemon manages only registered `.vm` clones whose device, inode and `.swarm-id` match. Never rename, replace or manage them concurrently outside the daemon. At startup it checks registered clones. `list` shows an in-memory snapshot. An interrupted clone can leave an unregistered VM. External changes or interrupted deletion can leave invalid records. During a safe maintenance window, stop the daemon and verify ownership before resolving discrepancies. A name alone does not establish ownership.

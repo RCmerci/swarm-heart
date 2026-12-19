@@ -1,4 +1,4 @@
-"""One-time Pi enrollment over certificate-authenticated SSH."""
+"""One-time Pi enrollment over SSH."""
 import json
 import os
 from pathlib import Path

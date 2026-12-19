@@ -21,7 +21,7 @@ let dispatch line =
         exact fields ["op";"name";"blueprint"]; slug (string "blueprint"))
       else (exact fields ["op";"name"]; "auto") in
       Fleet.change "create" (slug (string "name")) blueprint
-  | ("start" | "stop" | "delete") as op -> exact fields ["op";"name"];
+  | ("start" | "stop" | "reset" | "delete") as op -> exact fields ["op";"name"];
       Fleet.change op (slug (string "name")) ""
   | _ -> fail "invalid operation"
 

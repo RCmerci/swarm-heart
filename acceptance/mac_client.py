@@ -1,4 +1,4 @@
-"""Verify the public Host certificate before manual trust and optional Codex registration."""
+"""Verify the MCP TLS certificate before manual trust and optional Codex registration."""
 import argparse
 import hashlib
 import json

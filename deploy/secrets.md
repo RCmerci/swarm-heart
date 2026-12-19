@@ -13,7 +13,7 @@ install -m 600 deploy/skills/secrets-inspect/SKILL.md "$dir/"
 install -m 700 deploy/skills/secrets-inspect/secrets-inspect "$dir/"
 ```
 
-Follow the [deployment steps](../README.md#production-endpoint). The Host passes the two files over certificate-verified SSH. Pi and Devin discover `~/.agents/skills/secrets-inspect/SKILL.md`. The Guest command lives in `~/.local/bin` and uses the image's Homebrew Python 3.11. No image rebuild is needed.
+Follow the [deployment steps](../README.md#production-endpoint). The Host passes the two files over SSH with the pinned Guest key. Pi and Devin discover `~/.agents/skills/secrets-inspect/SKILL.md`. The Guest command lives in `~/.local/bin` and uses the image's Homebrew Python 3.11. No image rebuild is needed.
 
 Stop and start existing VMs through swarm-heart once to attach the new read-only Lume share. A Guest reboot alone does not change Lume launch options. Restart existing agent sessions to refresh skill discovery. The Host reads the files again on the next VM start. If you omit the skill directory, the read-only share still applies.
 

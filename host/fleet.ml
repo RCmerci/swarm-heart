@@ -2,7 +2,7 @@ open Command
 open Config
 
 type key_status = [ `Unset | `Applied | `Policy_required | `Failed ]
-type state = Stopped | Provisioning | Ready of {ip:string; ca:string; sync:key_status}
+type state = Stopped | Provisioning | Ready of {ip:string; host_key:string; sync:key_status}
            | Failed | Enrolling | Retrying
 type mode = Auto | Managed | Shared | Cua26 | Gui | Terminal
 type vm = {
@@ -39,11 +39,14 @@ let check_shared spec =
     with Error _ | Failure _ | Unix.Unix_error _ | Sys_error _ | End_of_file -> false in
   check valid "VM requires shared-desktop blueprint"
 
-let publish vm =
-  let mode = match vm.mode with
-    | Auto -> `Auto | Cua26 -> `Cua26 | Managed | Shared | Gui | Terminal -> `Standard in
-  let signer = Ssh_keys.host_ca () in
-  if Enrollment.publish ~mode ~signer vm.id vm.name then Some signer else None
+let binding_mode vm = match vm.mode with
+  | Auto -> "auto" | Cua26 -> "cua26"
+  | Managed | Shared | Gui | Terminal -> "standard"
+
+let pinned vm =
+  match Enrollment.pinned ~mode:(binding_mode vm) vm.name vm.id with
+  | Some key -> key
+  | None -> fail "VM not enrolled"
 
 let fleet = Atomic.make []
 let writer = Mutex.create ()
@@ -109,32 +112,27 @@ let address vm = match inspect vm with
 
 let ssh vm ip =
   owned vm;
+  let alias = Enrollment.alias vm.name vm.id and key = pinned vm in
   Enrollment.check_file ~secret:true (root ^ "/identity");
-  Enrollment.check_file (root ^ "/identity-cert.pub");
-  Enrollment.check_file (root ^ "/known_hosts");
   ["ssh"; "-F"; "/dev/null"; "-T"; "-i"; root ^ "/identity";
-   "-oCertificateFile=" ^ root ^ "/identity-cert.pub"; "-oBatchMode=yes";
-   "-oPasswordAuthentication=no"; "-oKbdInteractiveAuthentication=no"; "-oPubkeyAcceptedAlgorithms=ssh-ed25519-cert-v01@openssh.com,ssh-ed25519";
+   "-oBatchMode=yes"; "-oPubkeyAcceptedAlgorithms=ssh-ed25519";
    "-oPreferredAuthentications=publickey"; "-oIdentitiesOnly=yes"; "-oIdentityAgent=none";
    "-oClearAllForwardings=yes"; "-oEscapeChar=none"; "-oUpdateHostKeys=no";
    "-oStrictHostKeyChecking=yes"; "-oGlobalKnownHostsFile=/dev/null";
-   "-oUserKnownHostsFile=" ^ root ^ "/known_hosts"; "-oConnectTimeout=5";
-   "-oHostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com";
-   "-oHostKeyAlias=" ^ Enrollment.principal vm.name vm.id; "lume@" ^ Guest_ip.validate ip]
+   "-oUserKnownHostsFile=/dev/null"; "-oVerifyHostKeyDNS=no"; "-oConnectTimeout=5";
+   "-oHostKeyAlgorithms=ssh-ed25519"; "-oHostKeyAlias=" ^ alias;
+   "-oKnownHostsCommand=/bin/echo " ^ alias ^ " " ^ key; "lume@" ^ Guest_ip.validate ip]
 
-let guest vm ip args = ssh vm ip @ ("/usr/local/bin/swarm-guest" :: args)
-
-let auto_binding vm ip =
-  let alias = Enrollment.principal vm.name vm.id in
-  check (run ~raw:true "auto binding refused" (guest vm ip ["check-auto";alias]) = "auto-v1\n")
-    "auto binding mismatch"
+let check_binding vm ip =
+  let args = ["/usr/local/bin/swarm-guest"; "check-binding"; binding_mode vm;
+              Enrollment.alias vm.name vm.id] in
+  check (run ~raw:true "VM binding refused" (ssh vm ip @ args) = "ready\n")
+    "VM binding mismatch"
 
 let ready vm ip =
   check (run ~raw:true "SSH unavailable" (ssh vm ip @ ["/usr/bin/id";"-un"]) = "lume\n")
     "unexpected SSH identity";
-  (match vm.mode with
-   | Auto -> auto_binding vm ip
-   | Cua26 | Managed | Shared | Gui | Terminal -> ());
+  check_binding vm ip;
   address vm = ip
 
 let persist path write =
@@ -253,9 +251,9 @@ let monitor vm epoch =
               update Retrying; next := 0.
           | _ -> ());
          if active () && now () >= !next then (
-           (match publish vm with
+           (match Enrollment.enroll ~mode:(binding_mode vm) vm.name vm.id with
            | None -> update Enrolling
-           | Some ca ->
+           | Some host_key ->
              let ip = address vm in
              check (ready vm ip && running vm) "not ready";
              if not !skill_installed then (
@@ -272,7 +270,7 @@ let monitor vm epoch =
                  | Ready {sync=(`Applied | `Policy_required | `Unset) as status; _} -> status
                  | _ -> sync_keys vm ip in
                check (address vm = ip) "VM address changed";
-               update (Ready {ip; ca; sync})));
+               update (Ready {ip; host_key; sync})));
            next := now () +. 20.)
      with _ ->
        next := 0.;
@@ -291,7 +289,8 @@ let start vm =
         with Unix.Unix_error _ -> fail "cannot bind SSH port");
     let display = if desktop vm then ["--display";"native"] else ["--no-display"] in
     Vm_process.launch (lume vm "run" (display @ ["--vnc";"disabled";
-      "--shared-dir";Enrollment.share vm.id ^ ":rw";
+      "--shared-dir";Enrollment.exchange vm.id ^ ":rw";
+      "--shared-dir";Enrollment.binding vm.id ^ ":ro";
       "--shared-dir";Secret_skill.share () ^ ":ro";"--network";network]));
     (* Do not let a second start or a stop race the first run lock. *)
     let deadline = now () +. 15. in
@@ -314,6 +313,65 @@ let stop vm =
     if Option.is_some vm.forward then ignore (Thread.create (monitor vm) epoch)
     else ignore (new_epoch vm Failed);
     raise exn
+
+let check_image image =
+  trusted_dir storage;
+  check (not (Filename.is_relative storage)) "absolute Lume storage required";
+  trusted_dir (storage ^ "/" ^ image);
+  check (absent (storage ^ "/" ^ image ^ "/.swarm-id")) "cannot clone a VM";
+  check (not (fst (details image))) "base image running"
+
+let reset vm =
+  owned vm;
+  let spec = match vm.spec with Some spec -> spec | None -> fail "missing VM snapshot" in
+  if vm.mode = Shared then check_shared vm.spec;
+  check_image spec.image;
+  let pin = pinned vm in
+  let check_pin () =
+    check (pinned vm = pin) "clone key changed";
+    Option.iter (fun key -> check (key = pin) "clone key changed") (Enrollment.offered vm.id) in
+  check_pin ();
+  let identity = root ^ "/identity" in
+  Enrollment.check_file ~secret:true identity;
+  let management = run "invalid management key" ["ssh-keygen"; "-y"; "-P"; ""; "-f"; identity] in
+  let management = match String.split_on_char ' ' management with
+    | algorithm :: blob :: _ -> algorithm ^ " " ^ blob
+    | _ -> fail "invalid management key" in
+  Enrollment.validate management;
+  let image = storage ^ "/" ^ spec.image ^ "/disk.img" in
+  let disk = location vm.name ^ "/disk.img" in
+  let disk_id path =
+    Enrollment.check_file path;
+    let st = Unix.LargeFile.lstat path in
+    st.st_dev, st.st_ino, st.st_size in
+  let source = disk_id image and original = disk_id disk in
+  let _, _, size = source and _, _, capacity = original in
+  check (size = capacity) "disk size mismatch";
+  let was_running = running vm in
+  with_lock spec.image (fun free ->
+    check free "base image locked";
+    stop vm;
+    try
+      with_lock (physical vm.name) (fun free ->
+        check free "VM locked";
+        owned vm;
+        let temp = location vm.name ^ "/.reset-" ^ run "UUID failed" ["/usr/bin/uuidgen"] in
+        Unix.mkdir temp 0o700;
+        let staged = temp ^ "/disk.img" in
+        Fun.protect ~finally:(fun () ->
+          (try Unix.unlink staged with Unix.Unix_error _ -> ());
+          (try Unix.rmdir temp with Unix.Unix_error _ -> ())) (fun () ->
+          ignore (run ~timeout:180. "disk reset failed" ["/usr/bin/python3";"-I";"-c";
+            Reset_disk.script;image;disk;staged;pin;management]);
+          owned vm;
+          Enrollment.check_file ~secret:true staged;
+          check_pin ();
+          check (disk_id disk = original && disk_id image = source) "disk reset failed";
+          Unix.rename staged disk))
+    with exn ->
+      if was_running then (try start vm with _ -> fail "reset aborted and restart failed");
+      raise exn);
+  if was_running then (try start vm with _ -> fail "disk reset complete but start failed")
 
 let register name mode spec identity id port forward =
   {name; mode; spec; identity; id; port; forward; lock=Mutex.create (); epoch=0;
@@ -397,7 +455,7 @@ let verify_target vm ip =
   let unchanged () = match vm.state with Ready current -> current.ip = ip | _ -> false in
   try
     check (address vm = ip) "VM address changed";
-    if vm.mode = Auto then auto_binding vm ip;
+    check_binding vm ip;
     check (Mutex.protect vm.lock unchanged) "VM not ready"
   with exn ->
     Mutex.protect vm.lock (fun () -> if unchanged () then set_state vm Retrying);
@@ -406,6 +464,9 @@ let verify_target vm ip =
 let key_status = function
   | `Unset -> "unconfigured" | `Applied -> "applied"
   | `Policy_required -> "policy_required" | `Failed -> "failed"
+
+let destination vm ip host_key =
+  ["ip", `String ip; "alias", `String (Enrollment.alias vm.name vm.id); "host_key", `String host_key]
 
 let sync_vm ~revoke vm =
   let result status fields =
@@ -416,17 +477,17 @@ let sync_vm ~revoke vm =
         | Ready data -> set_state vm (Ready {data with sync=`Failed})
         | _ -> ());
     match state vm with
-    | Ready {ip; ca; _} as target ->
+    | Ready {ip; host_key; _} as target ->
         verify_target vm ip;
         let sync = sync_keys vm ip in
         Mutex.protect vm.lock (fun () ->
           check (vm.state == target) "VM changed";
-          set_state vm (Ready {ip; ca; sync}));
+          set_state vm (Ready {ip; host_key; sync}));
         (match sync with
          | `Unset -> result "failed" []
          | `Policy_required | `Failed -> result (key_status sync) []
          | `Applied ->
-             result "applied" ["ip", `String ip; "alias", `String (Enrollment.principal vm.name vm.id)])
+             result "applied" (destination vm ip host_key))
     | Stopped | Provisioning | Enrolling | Retrying | Failed ->
         owned vm;
         result "pending" [])
@@ -451,7 +512,6 @@ let list_ssh_keys target =
 
 let update_ssh_keys target op key =
   with_scope ~authorize:(op = `Authorize) target (fun scope vms ->
-    let ca = Ssh_keys.host_ca () in
     let clones = List.filter_map (fun vm -> if vm.mode = Shared then Some vm.id else None) vms in
     Ssh_keys.update ~persist ~clones scope op key;
     (* Independent SSH timeouts must fit within one MCP request. *)
@@ -460,15 +520,14 @@ let update_ssh_keys target op key =
       let worker = Thread.create (fun () -> result := sync_vm ~revoke:(op = `Revoke) vm) () in
       worker, result) vms in
     let rows = List.map (fun (worker, result) -> Thread.join worker; !result) jobs in
-    `Assoc ["scope", `String target; "host_ca", `String ca; "vms", `List rows])
+    `Assoc ["scope", `String target; "vms", `List rows])
 
 let list () =
   let describe vm =
     let offline status = ["state", `String status; "ip", `String ""] in
     let fields = match state vm with
-      | Ready {ip; ca; sync} ->
-          ["ssh_keys", `String (key_status sync); "state", `String "ready"; "ip", `String ip; "host_ca", `String ca;
-           "alias", `String (Enrollment.principal vm.name vm.id)]
+      | Ready {ip; host_key; sync} ->
+          ["ssh_keys", `String (key_status sync); "state", `String "ready"] @ destination vm ip host_key
       | Enrolling -> offline "enrolling"
       | Retrying -> offline "retrying"
       | Failed -> offline "failed"
@@ -494,13 +553,9 @@ let change op name blueprint =
           | "cua26" -> Cua26
           | "shared-desktop" -> check_shared (Some config); Shared
           | _ -> Managed in
-        trusted_dir storage;
-        check (not (Filename.is_relative storage)) "absolute Lume storage required";
-        trusted_dir (storage ^ "/" ^ config.image);
-        check (absent (storage ^ "/" ^ config.image ^ "/.swarm-id")) "cannot clone a VM";
+        check_image config.image;
         check (List.length current < 32) "VM limit reached";
         check (absent (location name) && absent (record name)) "Lume name occupied";
-        check (not (fst (details config.image))) "base image running";
         let port, relay = allocate ~shared:(mode = Shared) (ssh_interface ()) current in
         let vm = try
           with_lock config.image (fun free ->
@@ -521,6 +576,7 @@ let change op name blueprint =
     | _, None -> fail "unknown VM"
     | "start", Some vm -> start vm; success vm
     | "stop", Some vm -> stop vm; success vm
+    | "reset", Some vm -> reset vm; success vm
     | "delete", Some vm ->
         stop vm;
         with_lock (physical name) (fun free ->

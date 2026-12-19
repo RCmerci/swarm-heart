@@ -81,7 +81,11 @@ class ClientTest(unittest.TestCase):
         subprocess.run(['ssh-keygen', '-qt', 'ed25519', '-N', '', '-f', key.with_suffix('')], check=True)
         public = ' '.join(key.read_text().split()[:2])
         fingerprint = subprocess.check_output(['ssh-keygen', '-lf', key], text=True).split()[1]
-        reply = {'scope': '*', 'host_ca': public, 'fingerprint': fingerprint, 'vms': []}
+        host_key = self.home / 'host.pub'
+        subprocess.run(['ssh-keygen', '-qt', 'ed25519', '-N', '', '-f', host_key.with_suffix('')], check=True)
+        pin = ' '.join(host_key.read_text().split()[:2])
+        host_fingerprint = subprocess.check_output(['ssh-keygen', '-lf', host_key], text=True).split()[1]
+        reply = {'scope': '*', 'fingerprint': fingerprint, 'vms': []}
 
         def call(tool, **args):
             self.assertEqual((tool, args), ('authorize_ssh_key', {'target': '*', 'public_key': public}))
@@ -91,19 +95,26 @@ class ClientTest(unittest.TestCase):
             codex_http.authorize(call, key, 'lab.local')
         self.assertIn(fingerprint, output.getvalue())
         self.assertIn('current and future', output.getvalue())
-        for bad in (dict(reply, fingerprint='wrong'), dict(reply, scope='current')):
+        for bad in (dict(reply, fingerprint='wrong'), dict(reply, scope='current'), dict(reply, host_ca=pin)):
             with self.assertRaises(ValueError):
                 codex_http.authorize(lambda *a, **kw: bad, key, 'lab.local')
         reply['vms'] = [
             {'name': 'two', 'port': 2202, 'status': 'pending'},
             {'name': 'one', 'status': 'applied', 'alias': 'sh-vm-one-' + 'a' * 32 + '.swarm',
-             'ip': '192.0.2.2', 'port': 2201, 'command': 'ignored'}]
+             'ip': '192.0.2.2', 'port': 2201, 'command': 'ignored',
+             'host_key': pin, 'host_key_fingerprint': host_fingerprint}]
+        for invalid in (dict(host_key_fingerprint='wrong'), dict(host_key=pin + ' comment'), dict(host_ca=pin)):
+            bad = dict(reply, vms=[dict(reply['vms'][1], **invalid)])
+            with self.assertRaises(ValueError), patch('subprocess.run') as run, redirect_stdout(io.StringIO()):
+                codex_http.authorize(lambda *a, **kw: bad, key, 'lab.local')
+            run.assert_not_called()
         with patch('subprocess.run') as run, redirect_stdout(io.StringIO()) as output:
             run.return_value.stdout = b'lume\n'
             codex_http.authorize(call, key, 'lab.local')
             args = run.call_args.args[0]
             self.assertEqual(args[-3:], ['lume@lab.local', '/usr/bin/id', '-un'])
             self.assertIn('-oBatchMode=yes', args)
+            self.assertIn('-oKnownHostsCommand=/bin/echo ' + reply['vms'][1]['alias'] + ' ' + pin, args)
             self.assertEqual(args[args.index('-p') + 1], '2201')
             self.assertFalse(any(arg.startswith('-oProxyCommand=') for arg in args))
             self.assertIn(str(key.with_suffix('')), args)
@@ -112,6 +123,13 @@ class ClientTest(unittest.TestCase):
         self.assertIn('two pending', output.getvalue())
         self.assertNotIn('BatchMode', output.getvalue())
         self.assertNotIn('ignored', output.getvalue())
+        with patch('subprocess.run') as run, patch.object(Path, 'is_socket', return_value=True), redirect_stdout(io.StringIO()):
+            run.return_value.stdout = b'lume\n'
+            codex_http.authorize(call, key, 'lab.example.ts.net')
+            args = run.call_args.args[0]
+            self.assertIn('-oProxyCommand=/opt/homebrew/bin/tailscale --socket=' +
+                          str(self.home / '.swarm-heart/tailscale/control.sock') + ' nc %h %p', args)
+            self.assertIn('-oKnownHostsCommand=/bin/echo ' + reply['vms'][1]['alias'] + ' ' + pin, args)
         key.with_suffix('').rename(self.home / 'agent-only')
         reply['vms'][0]['status'] = 'policy_required'
         with patch('subprocess.run') as run, redirect_stdout(io.StringIO()) as output:

@@ -1,5 +1,6 @@
 """Exercise the real daemon with isolated commands and ephemeral SSH keys."""
 import base64
+from contextlib import contextmanager
 import errno
 import fcntl
 import getpass
@@ -63,9 +64,8 @@ class Fleet(unittest.TestCase):
             (self.store / image).mkdir()
             (self.store / image / "config.json").touch()
         (root / "ssh-keygen").symlink_to("/usr/bin/ssh-keygen")
-        new_key(self.state / "host_ca")
-        for name in ["identity", "identity-cert.pub", "known_hosts"]:
-            (self.state / name).touch(mode=0o600)
+        new_key(self.state / "identity")
+        (self.state / "identity.pub").write_text(keygen("-y", "-f", self.state / "identity"))
         script = Path(__file__).with_name("fake_tools.py").read_text()
         for tool in ["lume", "ssh"]:
             (root / tool).write_text(f"#!{sys.executable}\n" + script)
@@ -138,50 +138,189 @@ class Fleet(unittest.TestCase):
         return eventually(lambda: next((v for v in self.rpc("list")["vms"]
                                         if v["name"] == name and v["state"] == state), None))
 
-    def check_certificate(self, cert, kind, key, ca, principal, key_id):
-        info = [line.strip() for line in keygen("-Lf", cert).splitlines()]
-        self.assertIn(f"Type: ssh-ed25519-cert-v01@openssh.com {kind} certificate", info)
-        self.assertIn("Valid: forever", info)
-        self.assertIn(f'Key ID: "{key_id}"', info)
-        self.assertEqual(info[info.index("Principals:") + 1:info.index("Critical Options: (none)")],
-                         [principal])
-        self.assertEqual(keygen("-lf", cert).split()[1], keygen("-lf", key).split()[1])
-        self.assertIn("Signing CA: ED25519 " + keygen("-lf", ca).split()[1] + " (using ssh-ed25519)", info)
+    def check_binding(self, mode, name="one"):
+        vm = self.vm(name)
+        generation = (vm / ".swarm-id").read_text()
+        alias = f"sh-vm-{name}-{generation}.swarm"
+        key = keygen("-y", "-f", vm / "host").strip()
+        row = self.wait_state("ready", name)
+        self.assertEqual(row["alias"], alias)
+        self.assertEqual(row["host_key"], key)
+        pin = self.state / generation / "binding/identity"
+        self.assertEqual(pin.read_text(), f"{mode} {alias}\n{key}\n")
+        return pin
 
     def check_guest_login(self, row, authorized):
-        # Run the system sshd over pipes with a temporary policy and no TCP listener.
-        generation = (self.vm() / ".swarm-id").read_text()
-        # StrictModes rejects paths below the shared /private/tmp directory.
+        # Run the system sshd over pipes with no TCP listener. StrictModes rejects /private/tmp.
         temp = tempfile.TemporaryDirectory(dir=subprocess.check_output(
             ["getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip())
         self.addCleanup(temp.cleanup)
-        authorized = shutil.copy(authorized, Path(temp.name) / "authorized_keys")
+        grants = shutil.copy(authorized, Path(temp.name) / "authorized_keys")
+        management = shutil.copy(self.state / "identity.pub", Path(temp.name) / "swarm_management.pub")
         policy = self.root / "login-policy"
-        policy.write_text(f"""HostKey {self.vm()}/host
-HostCertificate {self.state}/{generation}/host-cert.pub
-HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com
-AuthorizedKeysFile {authorized}
-PubkeyAcceptedAlgorithms ssh-ed25519-cert-v01@openssh.com,ssh-ed25519
-AuthenticationMethods publickey
-DisableForwarding yes
-ForceCommand /usr/bin/id -un
-""")
-        ca = (self.state / "host_ca.pub").read_text().strip()
-        def login(identity, authority):
-            host = "lab.local"
-            args = server.guest_ssh(host, row, authority)
-            self.assertEqual(args[-1], "lume@lab.local")
-            self.assertEqual(args[args.index("-p") + 1], str(row["port"]))
-            return subprocess.run([args[0], "-oProxyCommand=/usr/sbin/sshd -ei -f " + str(policy),
-                                   "-oIdentityAgent=none", "-i", str(self.root / identity),
-                                   *args[1:-1], getpass.getuser() + "@127.0.0.1", "/usr/bin/id", "-un"],
+        config = (self.root / "guest-sshd.conf").read_text()
+        config = (config.replace("/private/etc/ssh/swarm_management.pub", str(management))
+                        .replace(".ssh/authorized_keys", str(grants))
+                        .replace("AllowUsers lume", "AllowUsers " + getpass.getuser())
+                        .replace("UsePAM yes", "UsePAM no"))
+        policy.write_text(config.replace("/private/etc/swarm/host_ed25519", str(self.vm() / "host"))
+                          + "\nForceCommand /usr/bin/id -un\n")
+
+        def login(options):
+            return subprocess.run(["/usr/bin/ssh", "-oProxyCommand=/usr/sbin/sshd -ei -f " + str(policy),
+                                   *options, getpass.getuser() + "@127.0.0.1", "/usr/bin/id", "-un"],
                                   capture_output=True, text=True, timeout=10)
-        result = login("client", ca)
+
+        command = server.guest_ssh("lab.local", row)
+        self.assertEqual(command[-1], "lume@lab.local")
+        self.assertEqual(command[command.index("-p") + 1], str(row["port"]))
+
+        def user(name):
+            return ["-oIdentityAgent=none", "-oIdentitiesOnly=yes", "-i", str(self.root / name),
+                    *command[1:-1]]
+
+        host = json.loads((self.vm() / "management-ssh").read_text())
+        client = user("client")
+        for options in [host, client]:
+            result = login(options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), getpass.getuser())
+
+        def refused(options, reason):
+            result = login(options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(reason, result.stderr)
+
+        wrong = self.root / "wrong"
+        new_key(wrong)
+        refused(user("wrong"), "Permission denied")
+        grants.write_text("")
+        refused(client, "Permission denied")
+        result = login(host)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), getpass.getuser())
-        new_key(self.root / "wrong")
-        self.assertNotEqual(login("wrong", ca).returncode, 0)
-        self.assertNotEqual(login("client", (self.root / "wrong.pub").read_text().strip()).returncode, 0)
+        shutil.copy(authorized, grants)
+        policy.write_text(policy.read_text().replace(str(self.vm() / "host"), str(wrong)))
+        for options in [host, client]:
+            refused(options, "Host key verification failed")
+
+    @contextmanager
+    def data_disk(self, disk, create=False):
+        mount = self.root / "volume"
+        mount.mkdir(exist_ok=True)
+        if create:
+            image = self.root / "test.dmg"
+            subprocess.check_call(["hdiutil", "create", "-quiet", "-size", "96m", "-fs", "APFS",
+                                   "-volname", "Reset", "-layout", "GPTSPUD", image])
+            image.rename(disk)
+        result = subprocess.check_output(["hdiutil", "attach", "-plist", "-nobrowse",
+            "-imagekey", "diskimage-class=CRawDiskImage", "-mountpoint", mount, disk])
+        devices = plistlib.loads(result)["system-entities"]
+        try:
+            self.assertTrue(mount.is_mount())
+            if create:
+                volume, = [d["dev-entry"] for d in devices if d.get("mount-point") == str(mount)]
+                subprocess.check_call(["diskutil", "apfs", "changeVolumeRole", volume, "D"])
+                (mount / "private/etc/swarm").mkdir(parents=True, mode=0o700)
+            yield mount / "private/etc/swarm"
+        finally:
+            device, = [d["dev-entry"] for d in devices if d.get("content-hint") == "GUID_partition_scheme"]
+            subprocess.check_call(["hdiutil", "detach", "-quiet", device])
+
+    def test_reset_disk(self):
+        self.spec("shared-desktop", gui=True)
+        self.boot()
+        port = self.ok("create", blueprint="shared-desktop")
+        original = self.wait_state("ready")
+        new_key(self.root / "client")
+        key = (self.root / "client.pub").read_text().strip()
+        self.assertEqual(self.rpc("authorize", target="one", public_key=key)["scope"], "one")
+        record = (self.state / "one.vm").read_bytes()
+        disk = self.vm() / "disk.img"
+        source = self.store / "base-image" / "disk.img"
+        with self.data_disk(source, create=True) as state:
+            (state / "mode-unbound").touch(mode=0o600)
+            (state.parent / "ssh").mkdir()
+            (state / "sshd.expected").write_bytes(subprocess.check_output(
+                ["/usr/sbin/sshd", "-G", "-f", self.root / "guest-sshd.conf"]))
+            shutil.copy(self.state / "identity.pub", state.parent / "ssh/swarm_management.pub")
+            (state / "version").write_text("new")
+        with self.data_disk(disk, create=True) as state:
+            (state / "user-data").write_text("discard")
+            shutil.copy(self.vm() / "host", state / "host_ed25519")
+        old = disk.stat().st_ino
+        with (source.parent / "config.json").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("error", self.rpc("reset", name="one"))
+            self.assertEqual(self.wait_state("ready")["port"], port)
+        (self.vm() / "home/.ssh/authorized_keys").unlink()
+        self.assertEqual(self.ok("reset"), port)
+        self.assertNotEqual(disk.stat().st_ino, old)
+        restored = self.wait_state("ready")
+        self.assertEqual(restored["alias"], original["alias"])
+        self.assertEqual(restored["host_key"], original["host_key"])
+        self.assertEqual((self.state / "one.vm").read_bytes(), record)
+        self.assertEqual((self.vm() / "home/.ssh/authorized_keys").read_text().strip(), key)
+        self.ok("stop")
+        with self.data_disk(disk) as state:
+            self.assertFalse((state / "user-data").exists())
+            self.assertEqual((state / "version").read_text(), "new")
+            self.assertEqual((state.parent / "ssh/swarm_management.pub").read_bytes(),
+                             (self.state / "identity.pub").read_bytes())
+            self.assertEqual(keygen("-y", "-f", state / "host_ed25519"), keygen("-y", "-f", self.vm() / "host"))
+            self.assertEqual((state / "host_ed25519.pub").read_text(), keygen("-y", "-f", self.vm() / "host"))
+        self.assertEqual(self.ok("reset"), port)
+        self.assertEqual(self.wait_state("stopped")["port"], port)
+        self.assertFalse((self.vm() / "worker").exists())
+        old = disk.stat().st_ino
+        exchange = self.state / record.decode().splitlines()[2] / "exchange/host.pub"
+        exchange.write_text(key + "\n")
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertEqual(disk.stat().st_ino, old)
+        exchange.write_text(original["host_key"] + "\n")
+        with self.data_disk(source) as state:
+            self.assertFalse((state / "host_ed25519").exists())
+            (state.parent / "ssh/swarm_management.pub").write_text(key + "\n")
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertEqual(disk.stat().st_ino, old)
+        with self.data_disk(source) as state:
+            shutil.copy(self.state / "identity.pub", state.parent / "ssh/swarm_management.pub")
+            (state / "mode-unbound").chmod(0o644)
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertEqual(disk.stat().st_ino, old)
+        with self.data_disk(source) as state:
+            (state / "mode-unbound").chmod(0o600)
+            policy = (state / "sshd.expected").read_bytes()
+            (state / "sshd.expected").unlink()
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertEqual(disk.stat().st_ino, old)
+        with self.data_disk(source) as state:
+            (state / "sshd.expected").write_bytes(policy)
+        with self.data_disk(disk) as state:
+            (state / "host_ed25519").unlink()
+            (state / "host_ed25519.pub").unlink()
+            new_key(state / "host_ed25519")
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertEqual(disk.stat().st_ino, old)
+        self.assertEqual(self.wait_state("stopped")["port"], port)
+        self.assertEqual((self.state / "one.vm").read_bytes(), record)
+
+    def test_reset_refuses_unsafe_disks(self):
+        self.boot()
+        self.ok("create")
+        self.wait_state("ready")
+        self.ok("stop")
+        disk = self.vm() / "disk.img"
+        image = self.store / "base-image" / "disk.img"
+        image.write_text("template")
+        disk.symlink_to(image)
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertTrue(disk.is_symlink())
+        self.assertEqual(image.read_text(), "template")
+        disk.unlink()
+        disk.write_text("original")
+        (self.vm() / ".swarm-id").write_text("wrong")
+        self.assertIn("error", self.rpc("reset", name="one"))
+        self.assertEqual(disk.read_text(), "original")
 
     def test_ssh_port_lifetime(self):
         self.boot()
@@ -256,11 +395,11 @@ ForceCommand /usr/bin/id -un
         key = (self.root / "client.pub").read_text().strip()
         def authorize(public_key=key):
             reply = self.rpc("authorize", target="*", public_key=public_key)
+            self.assertEqual(set(reply), {"scope", "vms"}, reply)
             self.assertEqual(reply["scope"], "*")
-            self.assertEqual(reply["host_ca"], (self.state / "host_ca.pub").read_text().strip())
             return {v["name"]: v for v in reply["vms"]}
         def keys(name):
-            return self.vm(name) / "home/.ssh/swarm_authorized_keys"
+            return self.vm(name) / "home/.ssh/authorized_keys"
         self.assertEqual(authorize(), {})
         grants = self.state / "authorized-ssh-keys"
         self.assertEqual(grants.read_text(), key + "\n")
@@ -294,8 +433,11 @@ ForceCommand /usr/bin/id -un
         self.assertIn(f"-p {one} ", command)
         self.assertNotIn("ProxyCommand", command)
         generation = (self.vm() / ".swarm-id").read_text()
+        public = self.vm() / "host.pub"
+        self.assertEqual(result["one"].pop("host_key_fingerprint"), keygen("-lf", public).split()[1])
         self.assertEqual(result["one"], dict(name="one", port=one, status="applied", ip="192.0.2.2",
-                                             alias=f"sh-vm-one-{generation}.swarm"))
+                                             alias=f"sh-vm-one-{generation}.swarm",
+                                             host_key=public.read_text().strip()))
         self.assertEqual(result["two"], dict(name="two", status="pending", port=two))
         self.assertEqual(keys("two").read_text(), key + "\n")
         self.assertEqual(keys("one").read_text(), key + "\n")
@@ -354,7 +496,7 @@ ForceCommand /usr/bin/id -un
         def listed(target, keys):
             self.assertEqual(self.rpc("list_ssh_keys", target=target), {"scope": target, "keys": keys})
         def installed(name="one"):
-            return self.vm(name) / "home/.ssh/swarm_authorized_keys"
+            return self.vm(name) / "home/.ssh/authorized_keys"
         for op in ("authorize", "revoke"):
             self.assertIn("error", self.rpc(op, public_key=key))
             self.assertIn("error", self.rpc(op, target="../one", public_key=key))
@@ -496,7 +638,7 @@ ForceCommand /usr/bin/id -un
         for _ in range(2):
             reply = self.rpc("revoke", target="one", public_key=key)
             self.assertEqual(reply["vms"][0]["status"], "applied")
-            self.assertEqual((self.vm() / "home/.ssh/swarm_authorized_keys").read_text(), "")
+            self.assertEqual((self.vm() / "home/.ssh/authorized_keys").read_text(), "")
         self.spec("shared-desktop", image="next", gui=True)
         self.assertIn("error", self.rpc("create", name="wrong", blueprint="shared-desktop"))
         self.assertIn("error", grant())
@@ -518,7 +660,7 @@ ForceCommand /usr/bin/id -un
             self.assertEqual(self.rpc("authorize", target=target, public_key=key(50)),
                              {"error": "too many SSH keys"})
         self.assertEqual(len(global_keys.read_text().splitlines()), 49)
-        self.assertEqual(len((self.vm() / "home/.ssh/swarm_authorized_keys").read_text().splitlines()), 50)
+        self.assertEqual(len((self.vm() / "home/.ssh/authorized_keys").read_text().splitlines()), 50)
 
     def test_registry_safety_and_revocation(self):
         self.boot()
@@ -540,7 +682,7 @@ ForceCommand /usr/bin/id -un
         for _ in range(2):
             self.assertEqual(self.rpc("authorize", target="*", public_key=key)["vms"][0]["status"], "applied")
             self.assertEqual(self.wait_state("ready")["ssh_keys"], "applied")
-        installed = self.vm() / "home/.ssh/swarm_authorized_keys"
+        installed = self.vm() / "home/.ssh/authorized_keys"
         self.assertEqual(installed.read_text(), key + "\n")
         self.shutdown()
         grants.write_text("")
@@ -548,92 +690,32 @@ ForceCommand /usr/bin/id -un
         self.assertEqual(self.wait_state("ready")["ssh_keys"], "applied")
         self.assertEqual(installed.read_text(), "")
 
-    def test_user_certificate(self):
-        signer = Path(__file__).resolve().parents[1] / "sign-user-cert"
-        ca = self.root / "user_ca"
-        new_key(ca)
-        new_key(self.root / "identity")
-        public = self.root / "identity.pub"
-        subprocess.run([signer, ca, public], check=True)
-        self.check_certificate(self.root / "identity-cert.pub", "user", public, ca, "lume", "swarm-host")
-
-    def test_host_certificate(self):
+    def test_host_key_binding(self):
         self.boot()
         self.ok("create")
-        self.wait_state("ready")
-        generation = (self.vm() / ".swarm-id").read_text()
-        alias = f"sh-vm-one-{generation}.swarm"
-        key_id = "auto-v1:" + alias
-        ca = self.state / "host_ca"
-        folder = self.state / generation
-        pin = folder / "host.pub"
-        cert = folder / "host-cert.pub"
-        target = folder / "exchange" / cert.name
-
-        def publish():
-            self.shutdown()
-            self.boot()
-            self.assertEqual(self.wait_state("ready")["alias"], alias)
-            self.assertEqual(cert.read_bytes(), target.read_bytes())
-
-        self.check_certificate(cert, "host", pin, ca, alias, key_id)
-        other = self.root / "other"
-        new_key(other)
-        candidate = self.root / "candidate.pub"
-        for validity, signer, principal, mode, key in [
-            ("-1m:+24h", ca, alias, key_id, pin),
-            ("always:forever", other, alias, key_id, pin),
-            ("always:forever", ca, alias + ",extra", key_id, pin),
-            ("always:forever", ca, alias, alias, pin),
-            ("always:forever", ca, alias, key_id, other.with_suffix(".pub")),
-        ]:
-            shutil.copyfile(key, candidate)
-            keygen("-q", "-s", signer, "-h", "-I", mode, "-n", principal, "-V", validity, candidate)
-            (self.root / "candidate-cert.pub").replace(cert)
-            shutil.copyfile(cert, target)
-            publish()
-            self.check_certificate(cert, "host", pin, ca, alias, key_id)
-
-        fields = cert.read_bytes().split()
-        blob = bytearray(base64.b64decode(fields[1]))
-        blob[-1] ^= 1
-        fields[1] = base64.b64encode(blob)
-        cert.write_bytes(b" ".join(fields) + b"\n")
-        publish()
-        self.check_certificate(cert, "host", pin, ca, alias, key_id)
-
-        # Rotate only the private key, leaving a stale host_ca.pub beside it.
-        shutil.copyfile(other, ca)
-        publish()
-        self.check_certificate(cert, "host", pin, other, alias, key_id)
-        os.utime(cert, (1, 1))
-        os.utime(target, (1, 1))
-        original = cert.read_bytes()
-        publish()
-        self.assertEqual(target.stat().st_mtime, 1)
-        target.unlink()
-        publish()
-        self.assertEqual(cert.read_bytes(), original)
-        self.assertEqual(cert.stat().st_mtime, 1)
-        (folder / "exchange" / "host.pub").write_text(other.with_suffix(".pub").read_text().strip() + "\n")
+        pin = self.check_binding("auto")
+        original = pin.read_bytes()
         self.shutdown()
         self.boot()
+        self.check_binding("auto")
+        self.shutdown()
+        exchange = pin.parent.parent / "exchange/host.pub"
+        shutil.copyfile(self.state / "identity.pub", exchange)
+        self.boot()
         self.wait_state("retrying")
+        self.assertEqual(pin.read_bytes(), original)
         self.ok("delete")
 
     def test_cua26_desktop(self):
         self.spec("cua26", image="cua26", gui=True)
         self.boot()
         self.ok("create", blueprint="cua26")
-        self.wait_state("ready")
+        self.check_binding("cua26")
         self.assertFalse((self.root / "unexpected-install").exists())
         record = (self.state / "one.vm").read_text().splitlines()
         self.assertEqual(record[3], "cua26-v1")
         generation = record[2]
         alias = f"sh-vm-one-{generation}.swarm"
-        folder = self.state / generation
-        self.check_certificate(folder / "host-cert.pub", "host", folder / "host.pub",
-                               self.state / "host_ca", alias, "cua26-v1:" + alias)
         args = self.worker()["args"]
         self.assertEqual(args[args.index("--vnc") + 1], "disabled")
         self.assertEqual(args[args.index("--display") + 1], "native")
@@ -690,9 +772,9 @@ ForceCommand /usr/bin/id -un
             self.wait_state("ready")
             args = self.worker()["args"]
             shares = [args[i+1] for i, arg in enumerate(args) if arg == "--shared-dir"]
-            exchange = self.state / (self.vm() / ".swarm-id").read_text() / "exchange"
+            folder = self.state / (self.vm() / ".swarm-id").read_text()
             store = self.state / "swarm-secrets"
-            self.assertEqual(shares, [f"{exchange}:rw", f"{store}:ro"])
+            self.assertEqual(shares, [f"{folder}/exchange:rw", f"{folder}/binding:ro", f"{store}:ro"])
             self.assertEqual(store.stat().st_mode & 0o777, 0o700)
             self.assertEqual(target.read_bytes(), skill.read_bytes())
             self.assertEqual(command.read_bytes(), cli.read_bytes())
@@ -1095,11 +1177,7 @@ ForceCommand /usr/bin/id -un
         self.shutdown()
         self.boot()
         self.assertEqual(self.wait_state("ready", "gui")["mode"], "desktop")
-        generation = (self.vm("gui") / ".swarm-id").read_text()
-        alias = f"sh-vm-gui-{generation}.swarm"
-        folder = self.state / generation
-        self.check_certificate(folder / "host-cert.pub", "host", folder / "host.pub",
-                               self.state / "host_ca", alias, alias)
+        self.check_binding("standard", "gui")
         self.ok("delete", "gui")
 
     def test_reject_unsafe_changes(self):
@@ -1267,9 +1345,12 @@ ForceCommand /usr/bin/id -un
         self.ok("delete")
 
     def test_retired_blueprint_is_restore_only(self):
+        desktop = self.spec("desktop", gui=True)
         self.boot()
-        self.ok("create")
+        self.ok("create", blueprint="desktop")
+        self.check_binding("standard")
         self.shutdown()
+        desktop.unlink()
         record = self.state / "one.vm"
         lines = record.read_text().splitlines()
         record.write_text("\n".join(["devin", *lines[1:3]]) + "\n")

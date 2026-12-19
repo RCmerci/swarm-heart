@@ -82,7 +82,7 @@ Use this setup only for trusted operators.
    ```
 
 10. Run `list_vms`. For full SSH access, call `authorize_ssh_key` with `target: "*"` and the administrator's Ed25519 public key.
-    Use the returned SSH command to verify the certificate and login.
+    Use the returned SSH command to verify the VM host key and login.
     Start a fresh Codex process after changing the endpoint or token. The userspace Mac profile uses an SSH ProxyCommand for SSH connections only.
 
 To revoke administrator access, remove the device share and grants. Rotate the remote token and restart MCP.
@@ -143,7 +143,13 @@ Verify the Host SSH key against the LAN fingerprint before saving a Herdr profil
 ## Connect with SSH
 
 With the standard Tailscale app, use the full MagicDNS name from `tailscale_command`.
-The command pins the clone certificate and reads the client's SSH configuration.
+The command pins the VM's Ed25519 key from MCP and ignores local SSH configuration.
+On a userspace client, insert the following argument after `/usr/bin/ssh` in that command. Replace `ACCOUNT` with the local account name. The Mac authorization check adds this option when it finds the userspace socket.
+
+```sh
+'-oProxyCommand=/opt/homebrew/bin/tailscale --socket=/Users/ACCOUNT/.swarm-heart/tailscale/control.sock nc %h %p'
+```
+
 Verify the first connection with that command before configuring Herdr.
 
 For regular SSH and Herdr, set a host-specific proxy in `~/.ssh/config` on userspace clients.
@@ -154,7 +160,7 @@ Host lab.example.ts.net
     ProxyCommand /opt/homebrew/bin/tailscale --socket=/Users/ACCOUNT/.swarm-heart/tailscale/control.sock nc %h %p
 ```
 
-Verify the Guest host key before accepting a new fingerprint.
+For other SSH clients, compare the presented Ed25519 fingerprint with `host_key_fingerprint` in the authenticated MCP response. Reject a mismatch.
 Use the actual port and name in both commands.
 
 ```sh
