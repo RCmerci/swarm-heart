@@ -34,8 +34,7 @@ def inventory(call, host):
         fields = {'name', 'mode', 'state', 'port'}
         if vm.get('state') == 'ready':
             fields.add('ssh_keys')
-            blocked = vm.get('mode') == 'shared-desktop' and vm.get('ssh_keys') != 'applied'
-            if not blocked and ('ssh' in vm or not host.endswith('.ts.net')):
+            if 'ssh' in vm or not host.endswith('.ts.net'):
                 fields.add('ssh')
                 validate_endpoint(vm.get('ssh'))
                 if vm['ssh']['hostname'] != host:
@@ -67,8 +66,8 @@ def authorize(call, path, host):
         raise ValueError('Choose an Ed25519 .pub file')
     with path.open('rb') as source:
         key = public_key(source.read(4097).decode('utf-8'))
-    reply = call('authorize_ssh_key', target='*', public_key=key)
-    if (not isinstance(reply, dict) or set(reply) != {'scope', 'fingerprint', 'vms'} or reply['scope'] != '*'
+    reply = call('authorize_ssh_key', public_key=key)
+    if (not isinstance(reply, dict) or set(reply) != {'fingerprint', 'vms'}
             or reply['fingerprint'] != fingerprint(key) or not isinstance(reply['vms'], list)):
         raise ValueError('Could not confirm authorization for this key on current and future VMs')
     print('Saved', reply['fingerprint'], 'for all current and future VMs on', host)
@@ -133,7 +132,7 @@ def verify(proc, site, host, lifecycle, ssh_key=None, check_vm=False):
     def call(tool, **args):
         if tool not in READ_ONLY:
             permitted = (tool in LIFECYCLE and lifecycle or
-                         tool == 'authorize_ssh_key' and ssh_key is not None and args.get('target') == '*')
+                         tool == 'authorize_ssh_key' and ssh_key is not None)
             if not permitted:
                 raise RuntimeError('Unexpected mutation')
         if tool != 'list_hosts':

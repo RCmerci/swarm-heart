@@ -1,22 +1,15 @@
 open Command
 
-type scope = Global | Clone of string
-
-let registry scope =
-  let directory = match scope with
-    | Global -> Config.root
-    | Clone id -> Config.root ^ "/" ^ Enrollment.generation id in
-  Enrollment.check_dir directory;
-  directory ^ "/authorized-ssh-keys"
+let registry = Config.root ^ "/authorized-ssh-keys"
 
 let limit = 50
 
-let read scope =
-  let path = registry scope in
-  match Unix.lstat path with
+let read () =
+  Enrollment.check_dir Config.root;
+  match Unix.lstat registry with
   | exception Unix.Unix_error (Unix.ENOENT, _, _) -> None
   | _ ->
-      let fd = Config.open_config path in
+      let fd = Config.open_config registry in
       let channel = Unix.in_channel_of_descr fd in
       Fun.protect ~finally:(fun () -> close_in_noerr channel) (fun () ->
         let stat = Unix.fstat fd in
@@ -29,29 +22,18 @@ let read scope =
           "invalid SSH key registry";
         Some keys)
 
-let list scope = Option.value (read scope) ~default:[]
+let list () = Option.value (read ()) ~default:[]
 
-let update ~persist ~clones scope op key =
+let update ~persist op key =
   Enrollment.validate key;
-  let previous = read scope in
+  let previous = read () in
   let keys = Option.value previous ~default:[] in
   let next = match op with
     | `Authorize -> if List.mem key keys then keys else keys @ [key]
     | `Revoke -> List.filter ((<>) key) keys in
-  let check_other other =
-    let other_keys = list other in
-    check (not (List.mem key other_keys)) "SSH key belongs to another scope";
-    if op = `Authorize then
-      check (List.length next + List.length other_keys <= limit) "too many SSH keys" in
   check (List.length next <= limit) "too many SSH keys";
-  (match scope with
-   | Global -> List.iter (fun id -> check_other (Clone id)) clones
-   | Clone _ -> check_other Global);
   if previous <> Some next then
-    persist (registry scope) (fun out -> List.iter (Printf.fprintf out "%s\n") next)
-
-let remove id =
-  try Unix.unlink (registry (Clone id)) with Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+    persist registry (fun out -> List.iter (Printf.fprintf out "%s\n") next)
 
 let install_script =
   {|
@@ -105,13 +87,10 @@ if (join("", @keys) ne $contents) {
 print "applied\n";
 |}
 
-let apply ~clone ssh =
-  match read Global, Option.bind clone (fun id -> read (Clone id)) with
-  | None, None -> `Unset
-  | global, scoped ->
-    let keys = Option.value global ~default:[] @ Option.value scoped ~default:[] in
-    check (List.length keys <= limit && List.length (List.sort_uniq compare keys) = List.length keys)
-      "invalid combined SSH keys";
+let apply ssh =
+  match read () with
+  | None -> `Unset
+  | Some keys ->
     let input, output = Unix.pipe ~cloexec:true () in
     Fun.protect ~finally:(fun () -> close input) (fun () ->
       Fun.protect ~finally:(fun () -> close output) (fun () ->

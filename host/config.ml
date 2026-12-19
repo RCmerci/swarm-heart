@@ -107,7 +107,7 @@ let scan () =
   trusted_dir directory;
   Sys.readdir directory |> Array.to_list |> List.sort compare
   |> List.filter_map (fun file ->
-    if Filename.check_suffix file ".yaml" then (
+    if Filename.check_suffix file ".yaml" && file <> "shared-desktop.yaml" then (
       let name = slug (Filename.chop_extension file) in
       let spec = load (Filename.concat directory file) in
       check_init name spec;

@@ -7,12 +7,11 @@ let dispatch line =
     | `Assoc fields -> fields | _ -> fail "invalid request" in
   let string key = match List.assoc_opt key fields with
     | Some (`String value) -> value | _ -> fail "invalid request" in
-  let target () = match string "target" with "*" -> "*" | name -> slug name in
   match string "op" with
   | ("authorize" | "revoke") as op ->
-      exact fields ["op";"target";"public_key"];
-      Fleet.update_ssh_keys (target ()) (if op = "authorize" then `Authorize else `Revoke) (string "public_key")
-  | "list_ssh_keys" -> exact fields ["op";"target"]; Fleet.list_ssh_keys (target ())
+      exact fields ["op";"public_key"];
+      Fleet.update_ssh_keys (if op = "authorize" then `Authorize else `Revoke) (string "public_key")
+  | "list_ssh_keys" -> exact fields ["op"]; Fleet.list_ssh_keys ()
   | "list" -> exact fields ["op"]; Fleet.list ()
   | "blueprints" -> exact fields ["op"];
       `Assoc ["blueprints",`List (List.map (fun (name,_) -> `String name) (blueprints ()))]

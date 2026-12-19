@@ -33,7 +33,7 @@ SECRET_LIMIT = 40
 SECRET_LOCK = threading.Lock()
 SECRET_TOOLS = {
     'set_secret': (
-        'Create or replace a Host secret for ALL current and future VMs, including shared desktops. '
+        'Create or replace a Host secret for ALL current and future VMs. '
         'Every VM user can read it. Keep the public description free of sensitive information.',
         ('host', 'name', 'description', 'value')),
     'get_secret': ('Look up a secret name and public description. The value stays out of MCP responses.',
@@ -62,21 +62,18 @@ TOOLS = {
     'delete_vm': ('Permanently delete a VM. Obtain user approval and repeat its name in confirm.',
                   ('host', 'name', 'confirm')),
     'authorize_ssh_key': (
-        'Grant SSH as lume on one shared-desktop clone. All clones can read fleet secrets. '
-        'Name a VM for scoped access. Only use * for explicit admin access to all current and future VMs. '
+        'Grant SSH as lume on ALL current and future VMs. All VMs can read fleet secrets. '
         'Use the Ed25519 .pub file from the intended client. Never send a private key. '
-        'Show the user key fingerprint and each VM status. '
-        'Pending VMs receive the key when ready. For policy_required, an admin must update the Guest SSH policy. '
-        'Report failed VMs separately. Use list_vms for SSH connection details.',
-        ('host', 'target', 'public_key')),
+        'Show the key fingerprint and per-VM status. Pending VMs receive the key when ready. '
+        'For policy_required, update the Guest SSH policy. Use list_vms for connection details.',
+        ('host', 'public_key')),
     'revoke_ssh_key': (
-        'Remove one SSH grant from its original scope. Use * to revoke a global grant. '
-        'Report VMs without applied status. Shared VM forwarding disconnects sessions. Other active sessions may remain.',
-        ('host', 'target', 'public_key')),
+        'Remove one SSH key from ALL current and future VMs. Report VMs without applied status. '
+        'Existing sessions may remain connected.',
+        ('host', 'public_key')),
     'list_ssh_keys': (
-        'List public keys and SHA256 fingerprints for one VM or the global scope (*). '
-        'A named list excludes global keys. Check both scopes to audit access.',
-        ('host', 'target')),
+        'List the public keys and SHA256 fingerprints authorized for all VMs on the Host.',
+        ('host',)),
 }
 
 
@@ -284,8 +281,6 @@ def public_vm(vm, host, endpoints):
     if vm['state'] != 'ready':
         return row
     row['ssh_keys'] = vm['ssh_keys']
-    if vm['mode'] == 'shared-desktop' and vm['ssh_keys'] != 'applied':
-        return row
     tailnet = endpoints.get(str(vm['port']))
     if host.endswith('.ts.net') and tailnet != host:
         return row
@@ -308,7 +303,6 @@ def rpc(host, request):
                               'unknown blueprint', 'Lume name occupied', 'VM limit reached', 'base image locked',
                               'base image running', 'clone failed', 'delete failed', 'RPC failed', 'VM locked',
                               'no free SSH port', 'cannot bind SSH port', 'too many SSH keys',
-                              'SSH key belongs to another scope', 'VM requires shared-desktop blueprint',
                               'VM not enrolled', 'clone key changed', 'disk size mismatch', 'disk reset failed',
                               'reset aborted and restart failed', 'disk reset complete but start failed',
                               'stop failed', 'start failed', 'VM still present', 'operation failed'):
@@ -326,22 +320,17 @@ def rpc(host, request):
                 return {'vms': [public_vm(vm, host, endpoints) for vm in items]}
         elif op == 'list_ssh_keys':
             keys = result.get('keys')
-            if (set(result) == {'scope', 'keys'} and result['scope'] == request['target']
+            if (set(result) == {'keys'}
                     and isinstance(keys, list) and len(keys) <= 50
                     and all(public_key(key) == key for key in keys) and len(set(keys)) == len(keys)):
-                return {'scope': result['scope'], 'keys': [
+                return {'keys': [
                     {'public_key': key, 'fingerprint': fingerprint(key)} for key in keys]}
         elif op in ('authorize', 'revoke'):
             items = result.get('vms')
-            target = request['target']
-            if (set(result) == {'scope', 'vms'} and result['scope'] == target
-                    and isinstance(items, list) and len(items) <= 32
+            if (set(result) == {'vms'} and isinstance(items, list) and len(items) <= 32
                     and all(map(valid_grant, items))
-                    and len({item['name'] for item in items}) == len(items)
-                    and len({item['port'] for item in items}) == len(items)
-                    and (target == '*' or len(items) == 1 and items[0]['name'] == target)):
-                return {'scope': target, 'fingerprint': fingerprint(request['public_key']),
-                        'vms': [{'name': item['name'], 'status': item['status']} for item in items]}
+                    and len({item['name'] for item in items}) == len(items)):
+                return {'fingerprint': fingerprint(request['public_key']), 'vms': items}
         elif result.get('ok') is True:
             if op == 'delete' and set(result) == {'ok'}:
                 return {}
@@ -366,16 +355,12 @@ def valid_destination(vm):
 
 
 def valid_grant(vm):
-    if not isinstance(vm, dict):
-        return False
-    if vm.get('status') == 'applied':
-        return set(vm) == {'name', 'port', 'status', 'alias', 'ip', 'host_key'} and valid_destination(vm)
-    return (set(vm) == {'name', 'port', 'status'} and slug(vm['name']) and valid_port(vm['port'])
-            and vm['status'] in ('pending', 'failed', 'policy_required'))
+    return (isinstance(vm, dict) and set(vm) == {'name', 'status'} and slug(vm['name'])
+            and vm['status'] in ('applied', 'pending', 'failed', 'policy_required'))
 
 
 def valid_vm(vm):
-    if not isinstance(vm, dict) or vm.get('mode') not in ('auto', 'desktop', 'shared-desktop', 'terminal'):
+    if not isinstance(vm, dict) or vm.get('mode') not in ('auto', 'desktop', 'terminal'):
         return False
     fields = {'name', 'ip', 'mode', 'state', 'port'}
     if vm.get('state') == 'ready':
@@ -400,9 +385,6 @@ def schema(name, entry):
                               'description': 'Secret value, up to 8192 UTF-8 bytes.'}
     if 'blueprint' in props:
         props['blueprint']['default'] = 'desktop'
-    if 'target' in props:
-        props['target'] = {'type': 'string', 'pattern': rf'^(?:\*|{SLUG})$',
-                           'description': 'One VM name or * for all current and future VMs.'}
     if 'public_key' in props:
         props['public_key'] = {'type': 'string', 'maxLength': 4096,
                                'description': 'One OpenSSH ssh-ed25519 public key with optional comment.'}
@@ -419,23 +401,19 @@ def call(config, tool, args):
         if args.keys() != keys or not slug(args['host']) or args['host'] not in config:
             raise Failure('Invalid secret fields or unknown host')
         return secret_operation(tool, args)
-    if 'target' in keys and args.get('target') != '*' and not slug(args.get('target')):
-        raise Failure('Specify target as a VM name or * for all current and future VMs')
     if not keys - {'blueprint'} <= args.keys() <= keys or not all(
-            slug(value) for key, value in args.items() if key not in ('public_key', 'target')):
+            slug(value) for key, value in args.items() if key != 'public_key'):
         raise Failure('Invalid fields; use lowercase letters, digits and internal hyphens (1–48)')
     if tool == 'list_hosts':
         return {'hosts': sorted(config)}
     if args['host'] not in config:
         raise Failure('Unknown host')
-    if args.get('name') == 'base-image' or args.get('target') == 'base-image':
+    if args.get('name') == 'base-image':
         raise Failure('Protected image')
     if tool in ('delete_vm', 'reset_vm') and args['confirm'] != args['name']:
         raise Failure('confirm must match name')
     op = {'list_blueprints': 'blueprints', 'list_ssh_keys': 'list_ssh_keys'}.get(tool, tool.split('_')[0])
     request = {'op': op}
-    if 'target' in args:
-        request['target'] = args['target']
     if 'public_key' in args:
         try:
             request['public_key'] = public_key(args['public_key'])

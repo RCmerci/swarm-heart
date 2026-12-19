@@ -1,3 +1,0 @@
-image: base-image
-network: nat
-gui: true

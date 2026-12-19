@@ -178,35 +178,22 @@ For create, start, stop, and reset, private RPC returns `ok` and `port`. MCP ret
 
 The client authenticates directly to the Guest on the mapped port. MCP reports each affected VM by name and sync status. Use `list_vms` for connection details.
 
-Use the private RPC with an explicit target. MCP strips the client key comment.
-The Host sends the public key set over its SSH connection to the verified Guest.
+Each grant covers every current and future VM on the Host. MCP strips the client key comment.
+The private RPC accepts these requests.
 
 ```json
-{"op":"authorize","target":"team","public_key":"ssh-ed25519 <base64>"}
-{"op":"list_ssh_keys","target":"team"}
-{"op":"revoke","target":"team","public_key":"ssh-ed25519 <base64>"}
+{"op":"authorize","public_key":"ssh-ed25519 <base64>"}
+{"op":"list_ssh_keys"}
+{"op":"revoke","public_key":"ssh-ed25519 <base64>"}
 ```
 
-A VM name selects its generation under `$SWARM_HOST_DIR/<id>/authorized-ssh-keys`.
-Only clones created from the trusted `shared-desktop` blueprint accept named grants.
-The Host stores a separate `shared-desktop-v1` marker in each registration.
-The regular desktop can contain credentials even after its initialization flags disappear.
-Keep the sealed image free of credentials.
-
-The explicit target `*` selects `$SWARM_HOST_DIR/authorized-ssh-keys`.
-Global keys also reach future clones. The Host limits each combined set to 50 distinct keys.
-The Host writes each registry atomically with mode 0600.
-A key cannot have both a global and a scoped grant.
-Query each scope separately to audit access.
-
+The Host stores up to 50 distinct public keys in `$SWARM_HOST_DIR/authorized-ssh-keys`.
+It writes this file atomically with mode 0600 and syncs the full list to each ready Guest.
 The Host manages the entire `/Users/lume/.ssh/authorized_keys` file. The separate root-owned `/private/etc/ssh/swarm_management.pub` keeps management access independent of user grants.
-It syncs the combined set when a Guest becomes ready and after each change.
-Offline VMs keep their old file until the next sync.
-Check for `applied` after a restart. For `policy_required`, update the Guest SSH policy.
-Revoking access to a shared VM closes its forwarded sessions before resync.
-Private VMs can retain active sessions after a global revocation.
-A stopped clone keeps its port. Deletion removes its scoped registry.
-A replacement clone gets a fresh identity even when it reuses a name or port.
+
+Offline VMs sync when they become ready. Check for `applied` after a restart.
+For `policy_required`, update the Guest SSH policy. Revoking a key can leave existing sessions connected.
+Check the sync status on every VM and verify that a fresh login with the revoked key fails.
 
 See the [Tailscale sharing guide](../deploy/tailscale.md) for the Host LaunchAgent and access policy.
 

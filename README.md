@@ -16,7 +16,7 @@ VMs start with Lume NAT. To check that a Guest can reach Google through the Host
 
 ## VM secrets
 
-Use [secrets-inspect](deploy/secrets.md) to pass named secrets to commands in Pi, Devin, or a shell. All VMs, including shared desktops, have read access to every stored value.
+Use [secrets-inspect](deploy/secrets.md) to pass named secrets to commands in Pi, Devin, or a shell. All VMs have read access to every stored value.
 
 ## Private deployment settings
 
@@ -46,7 +46,7 @@ On the Host, run `python3 swarm_config.py check-image` to compare the profile wi
 
 Deploy the Host, MCP server and newly sealed Guest images together. Existing certificate-based Guests cannot enroll with this release. Back up their data before replacing them. The MCP endpoint still requires HTTPS.
 
-The LAN services check the local destination of each connection against the configured interface's current IPv4 address. A wildcard listener in `lsof` is expected. After a DHCP change, reconnect by hostname once DNS updates. Shared desktops also accept loopback connections from the Host Tailscale service.
+The LAN services check the local destination of each connection against the configured interface's current IPv4 address. A wildcard listener in `lsof` is expected. After a DHCP change, reconnect by hostname once DNS updates. When `tailnet_admin` is enabled, ready VMs also accept loopback connections from the Host Tailscale service.
 
 Run the following from the repository root as the configured Host account. Verify that `lan_hostname` resolves to the address returned by `ipconfig getifaddr "$(python3 swarm_config.py get lan_interface)"`. Check that TCP 8443 is free. Keep the sealed image stopped. Verify the certificate lifetime and exact DNS SAN against `lan_hostname`. Keep the private key on the Host.
 
@@ -112,12 +112,11 @@ To verify SSH login as `lume` on the VM named in the private profile, run `pytho
 
 Follow the [Tailscale sharing guide](deploy/tailscale.md) for access from another network.
 For full management, configure a [dedicated remote admin token](deploy/tailscale.md#grant-full-administrator-access).
-For access to one clone, create a `shared-desktop` VM and use its name as the SSH key target.
-A named grant ends with that clone. A global grant covers every current and future VM.
+Each authorized SSH key grants access to all current and future VMs on the Host. Only grant access to trusted operators.
 
 ## Connect to a Guest on its SSH port
 
-Ask Codex to authorize this Mac's SSH public key on the configured Host for all current and future VMs and check the grant status. The client reads `~/.ssh/id_ed25519.pub` and calls `authorize_ssh_key` with `host`, `target: "*"`, and `public_key`. The server accepts one OpenSSH Ed25519 public key and discards its comment. Keep the private key on the client.
+Ask Codex to authorize this Mac's SSH public key on the configured Host for all current and future VMs and check the grant status. The client reads `~/.ssh/id_ed25519.pub` and calls `authorize_ssh_key` with `host` and `public_key`. The server accepts one OpenSSH Ed25519 public key and discards its comment. Keep the private key on the client.
 
 To run the same operation from the repository root and check each applied login, use the registered Codex environment.
 
@@ -127,11 +126,11 @@ python3 -B acceptance/codex_http.py --authorize-ssh
 
 For a different identity, append its `.pub` path. The check uses batch mode and expects `id -un` to return `lume`. Load encrypted keys into your local SSH agent first, or use the printed interactive command to enter the passphrase locally. The check exits with an error for a blocked policy, a failed installation or an unsuccessful login. Pending VMs can finish later.
 
-Both SSH grant tools return the client key's SHA256 `fingerprint`, the `scope`, and a `vms` array of `name` and `status` pairs. The Host saves the grant even with no VMs. Repeating the same grant retries installation without duplicating the key.
+Call `list_ssh_keys` with `host` to list public keys and fingerprints. Both `authorize_ssh_key` and `revoke_ssh_key` return the client key's SHA256 `fingerprint` and a `vms` array of `name` and `status` pairs. The Host saves the grant even with no VMs. Repeating the same grant retries installation without duplicating the key.
 
 | Status | Meaning |
 | --- | --- |
-| `applied` | The Guest installed the key. Call `list_vms` for connection details. |
+| `applied` | The Guest applied the updated key list. Call `list_vms` for connection details. |
 | `pending` | The Host will sync the key when the VM becomes ready. |
 | `policy_required` | Verify the [Guest SSH policy](guest/README.md) and the source image before retrying. |
 | `failed` | Check VM ownership, network, SSH and file permissions. The Host processes other VMs independently. |
@@ -155,7 +154,7 @@ Call `list_vms` over authenticated MCP. A ready VM can return this connection re
 }
 ```
 
-A VM keeps its port across stops and resets. Until it is ready, the row contains only `name`, `mode`, `state`, and `port`. Check `ssh_keys` for the latest sync result. The value `unconfigured` means the Host has no key registry. Shared desktops require an applied grant sync before MCP publishes `ssh`. The Tailscale endpoint also requires an active port forward.
+A VM keeps its port across stops and resets. Until it is ready, the row contains only `name`, `mode`, `state`, and `port`. Check `ssh_keys` for the latest sync result. The value `unconfigured` means the Host has no key registry. The Tailscale endpoint also requires an active port forward.
 
 Connect to `ssh.hostname` as `ssh.username` on `port`. A LAN response can also include a distinct `ssh.tailscale_hostname` for remote clients. Pin the exact Ed25519 key in `ssh.host_key` during the SSH handshake. Reject a mismatch. After deletion the Host can reuse the port. Fetch a new record for a replacement VM.
 

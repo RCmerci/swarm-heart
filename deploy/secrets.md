@@ -1,6 +1,6 @@
 # Use Host secrets in VM commands
 
-Every VM on this Host can read every stored secret, including `shared-desktop` clones. Anyone with shell access can read the files directly. Only store values that all VM users may use. Keep SSH private keys, MCP bearer tokens, and personal agent credentials out of this store.
+Every VM on this Host can read every stored secret. Anyone with shell access can read the files directly. Only store values that all VM users may use. Keep SSH private keys, MCP bearer tokens, and personal agent credentials out of this store.
 
 ## Install on the Host
 

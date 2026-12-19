@@ -4,7 +4,7 @@ open Config
 type key_status = [ `Unset | `Applied | `Policy_required | `Failed ]
 type state = Stopped | Provisioning | Ready of {ip:string; host_key:string; sync:key_status}
            | Failed | Enrolling | Retrying
-type mode = Auto | Managed | Shared | Cua26 | Gui | Terminal
+type mode = Auto | Managed | Cua26 | Gui | Terminal
 type vm = {
   name:string; mode:mode; mutable spec:blueprint option; identity:string; id:string;
   port:int; mutable forward:Ssh_forward.t option;
@@ -16,7 +16,6 @@ let current_epoch vm epoch = Mutex.protect vm.lock (fun () -> vm.epoch = epoch)
 
 let set_state vm state =
   let target = match state with
-    | Ready {sync; _} when vm.mode = Shared && sync <> `Applied -> None
     | Ready {ip; _} -> Some (Unix.inet_addr_of_string ip, 22)
     | _ -> None in
   Option.iter (fun relay -> Ssh_forward.set_target relay target) vm.forward;
@@ -28,20 +27,11 @@ let new_epoch vm state =
     set_state vm state;
     vm.epoch)
 
-let desktop vm = vm.mode = Managed || vm.mode = Shared || vm.mode = Cua26 || vm.mode = Gui
-let shared_spec = {image="base-image"; gui=true; init=Vm_only}
-
-let check_shared spec =
-  let valid =
-    try
-      trusted_dir directory;
-      spec = Some shared_spec && load (Filename.concat directory "shared-desktop.yaml") = shared_spec
-    with Error _ | Failure _ | Unix.Unix_error _ | Sys_error _ | End_of_file -> false in
-  check valid "VM requires shared-desktop blueprint"
+let desktop vm = vm.mode = Managed || vm.mode = Cua26 || vm.mode = Gui
 
 let binding_mode vm = match vm.mode with
   | Auto -> "auto" | Cua26 -> "cua26"
-  | Managed | Shared | Gui | Terminal -> "standard"
+  | Managed | Gui | Terminal -> "standard"
 
 let pinned vm =
   match Enrollment.pinned ~mode:(binding_mode vm) vm.name vm.id with
@@ -148,22 +138,12 @@ let persist path write =
 
 let registration vm blueprint spec =
   let mode = match vm.mode with
-    | Auto -> "auto-v1" | Managed -> "desktop-v1" | Shared -> "shared-desktop-v1" | Cua26 -> "cua26-v1"
+    | Auto -> "auto-v1" | Managed -> "desktop-v1" | Cua26 -> "cua26-v1"
     | Gui -> "gui" | Terminal -> "terminal" in
   Printf.sprintf "%s\n%s\n%s\n%s\n%s\n" blueprint vm.identity vm.id mode (snapshot spec)
 
 let save vm blueprint spec =
   persist (record vm.name) (fun channel -> output_string channel (registration vm blueprint spec))
-
-let check_shared_vm vm =
-  check (vm.mode = Shared) "VM requires shared-desktop blueprint";
-  check_shared vm.spec;
-  let path = record vm.name in
-  Enrollment.check_file path;
-  let expected = registration vm "shared-desktop" shared_spec in
-  check ((Unix.lstat path).st_size = String.length expected &&
-         In_channel.with_open_text path In_channel.input_all = expected)
-    "VM requires shared-desktop blueprint"
 
 let first_port = 2201
 let last_port = 2299
@@ -189,11 +169,11 @@ let save_port id port =
 
 let assigned vms port = List.exists (fun vm -> vm.port = port) vms
 
-let allocate ~shared interface vms =
+let allocate interface vms =
   let rec reserve port =
     check (port <= last_port) "no free SSH port";
     if assigned vms port then reserve (port + 1) else
-    match Ssh_forward.reserve ~shared ~interface ~port with
+    match Ssh_forward.reserve ~interface ~port with
     | relay -> port, relay
     | exception Unix.Unix_error (Unix.EADDRINUSE, _, _) -> reserve (port + 1)
     | exception Unix.Unix_error _ -> fail "cannot bind SSH port" in
@@ -228,8 +208,7 @@ let initialize vm epoch ip =
   | _ -> ()
 
 let sync_keys vm ip =
-  let clone = if vm.mode = Shared then Some vm.id else None in
-  try (Ssh_keys.apply ~clone (ssh vm ip) :> key_status)
+  try (Ssh_keys.apply (ssh vm ip) :> key_status)
   with _ -> Printf.eprintf "%s: SSH key installation failed\n%!" vm.name; `Failed
 
 let monitor vm epoch =
@@ -284,8 +263,7 @@ let start vm =
   try
     Mutex.protect vm.lock (fun () ->
       if Option.is_none vm.forward then
-        try vm.forward <- Some (Ssh_forward.reserve ~shared:(vm.mode = Shared)
-                                  ~interface:(ssh_interface ()) ~port:vm.port)
+        try vm.forward <- Some (Ssh_forward.reserve ~interface:(ssh_interface ()) ~port:vm.port)
         with Unix.Unix_error _ -> fail "cannot bind SSH port");
     let display = if desktop vm then ["--display";"native"] else ["--no-display"] in
     Vm_process.launch (lume vm "run" (display @ ["--vnc";"disabled";
@@ -324,7 +302,6 @@ let check_image image =
 let reset vm =
   owned vm;
   let spec = match vm.spec with Some spec -> spec | None -> fail "missing VM snapshot" in
-  if vm.mode = Shared then check_shared vm.spec;
   check_image spec.image;
   let pin = pinned vm in
   let check_pin () =
@@ -390,25 +367,22 @@ let restore specs =
           slug bp, identity, Enrollment.generation id, marker, extra
       | _ -> fail "invalid VM record" in
     check ((blueprint = "cua26") = (marker = "cua26-v1")) "Cua registration mismatch";
-    check ((blueprint = "shared-desktop") = (marker = "shared-desktop-v1")) "shared registration mismatch";
     let mode = match marker with
       | "cua26-v1" -> Cua26
-      | "shared-desktop-v1" -> Shared
       | "auto-v1" when blueprint = "auto" -> Auto
       | "desktop-v1" when blueprint <> "auto" -> Managed
       | "gui" when blueprint <> "auto" -> Gui
       | ("" | "terminal") when blueprint = "devin" -> Terminal
       | "" when blueprint <> "auto" -> Gui
       | _ -> fail "invalid VM mode" in
-    let gui = mode = Gui || mode = Managed || mode = Shared || mode = Cua26 in
+    let gui = mode = Gui || mode = Managed || mode = Cua26 in
     let spec = match extra with
-      | [] when mode <> Cua26 && mode <> Shared ->
+      | [] when mode <> Cua26 ->
           (* Older records only stored the blueprint name. Never infer a new mode. *)
           (match List.assoc_opt blueprint specs with
            | Some (spec : blueprint) when spec.gui = gui -> Some {spec with init=Vm_only}
            | _ -> None)
       | [line] when marker <> "" ->
-          check (mode <> Shared || line = snapshot shared_spec) "invalid shared snapshot";
           let spec = parse_snapshot line in
           check_init blueprint spec;
           check (spec.init = Vm_only || mode = Auto || mode = Managed) "invalid initialization mode";
@@ -416,7 +390,7 @@ let restore specs =
           check (spec.gui = gui) "VM snapshot mode mismatch";
           Some spec
       | _ -> fail "invalid VM snapshot" in
-    id, mode = Shared, fun port forward ->
+    id, fun port forward ->
       let vm = register name mode spec identity id port forward in
       (match extra, spec with
        | [], Some spec ->
@@ -432,19 +406,19 @@ let restore specs =
       else try Some (load file) with
         | Error _ | Unix.Unix_error _ | Sys_error _ | Failure _ ->
             prerr_endline "skipping invalid VM registration"; None) in
-  let saved, pending = List.partition_map (fun (id, shared, make) ->
+  let saved, pending = List.partition_map (fun (id, make) ->
     match read_port id with
-    | Some port -> Either.Left (port, shared, make)
-    | None -> Either.Right (id, shared, make)) entries in
-  let restored = List.fold_left (fun vms (port, shared, make) ->
+    | Some port -> Either.Left (port, make)
+    | None -> Either.Right (id, make)) entries in
+  let restored = List.fold_left (fun vms (port, make) ->
     check (not (assigned vms port)) "duplicate SSH port";
-    let relay = try Some (Ssh_forward.reserve ~shared ~interface ~port)
+    let relay = try Some (Ssh_forward.reserve ~interface ~port)
       with Unix.Unix_error (Unix.EADDRINUSE, _, _) ->
         Printf.eprintf "SSH port %d is in use\n%!" port;
         None in
     make port relay :: vms) [] saved in
-  let vms = List.fold_left (fun vms (id, shared, make) ->
-    let port, relay = allocate ~shared interface vms in
+  let vms = List.fold_left (fun vms (id, make) ->
+    let port, relay = allocate interface vms in
     save_port id port;
     make port (Some relay) :: vms) restored pending in
   Atomic.set fleet vms;
@@ -468,14 +442,9 @@ let key_status = function
 let destination vm ip host_key =
   ["ip", `String ip; "alias", `String (Enrollment.alias vm.name vm.id); "host_key", `String host_key]
 
-let sync_vm ~revoke vm =
-  let result status fields =
-    `Assoc (("name", `String vm.name) :: ("port", `Int vm.port) :: ("status", `String status) :: fields) in
+let sync_vm vm =
+  let result status = `Assoc ["name", `String vm.name; "status", `String status] in
   try Mutex.protect vm.keys (fun () ->
-    if revoke && vm.mode = Shared then
-      Mutex.protect vm.lock (fun () -> match vm.state with
-        | Ready data -> set_state vm (Ready {data with sync=`Failed})
-        | _ -> ());
     match state vm with
     | Ready {ip; host_key; _} as target ->
         verify_target vm ip;
@@ -483,44 +452,32 @@ let sync_vm ~revoke vm =
         Mutex.protect vm.lock (fun () ->
           check (vm.state == target) "VM changed";
           set_state vm (Ready {ip; host_key; sync}));
-        (match sync with
-         | `Unset -> result "failed" []
-         | `Policy_required | `Failed -> result (key_status sync) []
-         | `Applied ->
-             result "applied" (destination vm ip host_key))
+        result (match sync with `Unset -> "failed" | _ -> key_status sync)
     | Stopped | Provisioning | Enrolling | Retrying | Failed ->
         owned vm;
-        result "pending" [])
-  with _ -> result "failed" []
+        result "pending")
+  with _ -> result "failed"
 
-let with_scope ?(authorize=false) target action =
+let with_writer f =
   check (Mutex.try_lock writer) "busy";
-  Fun.protect ~finally:(fun () -> Mutex.unlock writer) (fun () ->
-    let current = Atomic.get fleet in
-    if target = "*" then action Ssh_keys.Global current
-    else match List.find_opt (fun vm -> vm.name = target) current with
-      | None -> fail "unknown VM"
-      | Some vm ->
-          owned vm;
-          if authorize then check_shared_vm vm;
-          action (Ssh_keys.Clone vm.id) [vm])
+  Fun.protect ~finally:(fun () -> Mutex.unlock writer) f
 
-let list_ssh_keys target =
-  with_scope target (fun scope _ ->
-    let keys = List.map (fun key -> `String key) (Ssh_keys.list scope) in
-    `Assoc ["scope", `String target; "keys", `List keys])
+let list_ssh_keys () =
+  with_writer (fun () ->
+    let keys = List.map (fun key -> `String key) (Ssh_keys.list ()) in
+    `Assoc ["keys", `List keys])
 
-let update_ssh_keys target op key =
-  with_scope ~authorize:(op = `Authorize) target (fun scope vms ->
-    let clones = List.filter_map (fun vm -> if vm.mode = Shared then Some vm.id else None) vms in
-    Ssh_keys.update ~persist ~clones scope op key;
+let update_ssh_keys op key =
+  with_writer (fun () ->
+    Ssh_keys.update ~persist op key;
+    let vms = Atomic.get fleet in
     (* Independent SSH timeouts must fit within one MCP request. *)
     let jobs = List.map (fun vm ->
       let result = ref `Null in
-      let worker = Thread.create (fun () -> result := sync_vm ~revoke:(op = `Revoke) vm) () in
+      let worker = Thread.create (fun () -> result := sync_vm vm) () in
       worker, result) vms in
     let rows = List.map (fun (worker, result) -> Thread.join worker; !result) jobs in
-    `Assoc ["scope", `String target; "vms", `List rows])
+    `Assoc ["vms", `List rows])
 
 let list () =
   let describe vm =
@@ -534,14 +491,13 @@ let list () =
       | Stopped -> offline "stopped"
       | Provisioning -> offline "provisioning" in
     let mode = match vm.mode with
-      | Auto -> "auto" | Shared -> "shared-desktop" | Terminal -> "terminal"
+      | Auto -> "auto" | Terminal -> "terminal"
       | Managed | Gui | Cua26 -> "desktop" in
     `Assoc (["mode", `String mode; "name", `String vm.name; "port", `Int vm.port] @ fields) in
   `Assoc ["vms", `List (List.map describe (Atomic.get fleet))]
 
 let change op name blueprint =
-  check (Mutex.try_lock writer) "busy";
-  Fun.protect ~finally:(fun () -> Mutex.unlock writer) (fun () ->
+  with_writer (fun () ->
     let current = Atomic.get fleet in
     let success vm = `Assoc ["ok", `Bool true; "port", `Int vm.port] in
     match op, List.find_opt (fun vm -> vm.name = name) current with
@@ -551,12 +507,11 @@ let change op name blueprint =
         let mode = match blueprint with
           | "auto" -> Auto
           | "cua26" -> Cua26
-          | "shared-desktop" -> check_shared (Some config); Shared
           | _ -> Managed in
         check_image config.image;
         check (List.length current < 32) "VM limit reached";
         check (absent (location name) && absent (record name)) "Lume name occupied";
-        let port, relay = allocate ~shared:(mode = Shared) (ssh_interface ()) current in
+        let port, relay = allocate (ssh_interface ()) current in
         let vm = try
           with_lock config.image (fun free ->
             check free "base image locked";
@@ -583,7 +538,6 @@ let change op name blueprint =
           check free "VM locked";
           ignore (run ~timeout:60. "delete failed" (lume vm "delete" ["--force"])));
         check (absent (location name)) "VM still present";
-        if vm.mode = Shared then Ssh_keys.remove vm.id;
         Sys.remove (record name);
         Atomic.set fleet (List.filter (fun other -> other != vm) current);
         Option.iter Ssh_forward.release vm.forward;

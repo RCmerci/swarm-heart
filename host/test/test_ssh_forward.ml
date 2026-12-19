@@ -62,7 +62,7 @@ let () =
   let interface fd = match Atomic.get address with
     | None -> None
     | Some lookup -> lookup fd in
-  let fw = Ssh_forward.reserve ~shared:false ~interface ~port in
+  let fw = Ssh_forward.reserve ~interface ~port in
   listener (fun server p ->
     Ssh_forward.set_target fw (Some (ip, p));
     let rejected () =
@@ -80,7 +80,7 @@ let () =
     Atomic.set address (Some local);
     accepted ());
   Ssh_forward.release fw;
-  let reserve () = Ssh_forward.reserve ~shared:false ~interface:local ~port in
+  let reserve () = Ssh_forward.reserve ~interface:local ~port in
   using (socket ()) (fun specific ->
     setsockopt specific SO_REUSEADDR true;
     bind specific (ADDR_INET (ip, port));
@@ -161,19 +161,20 @@ exec sleep 60
   putenv "SWARM_TAILSCALE_ADMIN" "0";
   putenv "SWARM_TAILSCALE_SOCKET" (dir ^ "/control.sock");
   let interface _ = None in
-  let reserve shared = Ssh_forward.reserve ~shared ~interface ~port in
-  let private_vm = reserve false in
+  let reserve () = Ssh_forward.reserve ~interface ~port in
+  let private_vm = reserve () in
   listener (fun _ p ->
     Ssh_forward.set_target private_vm (Some (ip, p));
     client port closed;
     assert (not (Sys.file_exists log)));
   Ssh_forward.release private_vm;
-  let shared = reserve true in
+  putenv "SWARM_TAILSCALE_ADMIN" "1";
+  let admin = reserve () in
   client port closed;
   assert (not (Sys.file_exists log));
   listener (fun server p ->
-    Ssh_forward.set_target shared (Some (ip, p));
-    session port server (fun c g -> transfer c g (Bytes.of_string "shared"));
+    Ssh_forward.set_target admin (Some (ip, p));
+    session port server (fun c g -> transfer c g (Bytes.of_string "admin"));
     let rec started n =
       if n = 0 then failwith "Tailscale Serve did not start";
       if not (Sys.file_exists log) || (stat log).st_size = 0
@@ -184,24 +185,18 @@ exec sleep 60
       | pid :: rest -> int_of_string pid, String.concat " " rest
       | [] -> assert false in
     assert (command = args);
-    Ssh_forward.set_target shared None;
+    Ssh_forward.set_target admin None;
     client port closed;
     (match kill pid 0 with
      | exception Unix_error (ESRCH,_,_) -> ()
      | () -> failwith "stale Serve process"));
-  Ssh_forward.release shared;
-  let next = reserve false in
+  Ssh_forward.release admin;
+  putenv "SWARM_TAILSCALE_ADMIN" "0";
+  let next = reserve () in
   listener (fun _ p ->
     Ssh_forward.set_target next (Some (ip, p));
     client port closed);
   Ssh_forward.release next;
   unlink log;
-  putenv "SWARM_TAILSCALE_ADMIN" "1";
-  let admin = reserve false in
-  listener (fun server p ->
-    Ssh_forward.set_target admin (Some (ip, p));
-    session port server (fun c g -> transfer g c (Bytes.of_string "admin")));
-  Ssh_forward.release admin;
-  if Sys.file_exists log then unlink log;
   unlink cli;
   rmdir dir

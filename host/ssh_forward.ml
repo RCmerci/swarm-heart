@@ -83,10 +83,10 @@ let bind_socket ip port =
     fd
   with exn -> close fd; raise exn
 
-let reserve ~shared ~interface ~port =
+let reserve ~interface ~port =
   let publish =
     let admin = Sys.getenv_opt "SWARM_TAILSCALE_ADMIN" = Some "1" in
-    match (shared || admin), Sys.getenv_opt "SWARM_TAILSCALE_SOCKET" with
+    match admin, Sys.getenv_opt "SWARM_TAILSCALE_SOCKET" with
     | true, Some socket when socket <> "" ->
         Some ["tailscale"; "--socket=" ^ socket; "serve"; Printf.sprintf "--tcp=%d" port;
               Printf.sprintf "tcp://127.0.0.1:%d" port]

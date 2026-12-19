@@ -1,7 +1,4 @@
-type scope = Global | Clone of string
-
-val list : scope -> string list
-val update : persist:(string -> (out_channel -> unit) -> unit) -> clones:string list ->
-  scope -> [ `Authorize | `Revoke ] -> string -> unit
-val remove : string -> unit
-val apply : clone:string option -> string list -> [ `Unset | `Applied | `Policy_required ]
+val list : unit -> string list
+val update : persist:(string -> (out_channel -> unit) -> unit) ->
+  [ `Authorize | `Revoke ] -> string -> unit
+val apply : string list -> [ `Unset | `Applied | `Policy_required ]

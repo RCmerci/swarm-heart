@@ -229,13 +229,13 @@ class Fleet(unittest.TestCase):
             subprocess.check_call(["hdiutil", "detach", "-quiet", device])
 
     def test_reset_disk(self):
-        self.spec("shared-desktop", gui=True)
+        self.spec("desktop", gui=True)
         self.boot()
-        port = self.ok("create", blueprint="shared-desktop")
+        port = self.ok("create", blueprint="desktop")
         original = self.wait_state("ready")
         new_key(self.root / "client")
         key = (self.root / "client.pub").read_text().strip()
-        self.assertEqual(self.rpc("authorize", target="one", public_key=key)["scope"], "one")
+        self.assertEqual(self.rpc("authorize", public_key=key)["vms"], [{"name": "one", "status": "applied"}])
         record = (self.state / "one.vm").read_bytes()
         disk = self.vm() / "disk.img"
         source = self.store / "base-image" / "disk.img"
@@ -396,9 +396,8 @@ class Fleet(unittest.TestCase):
         new_key(self.root / "client")
         key = (self.root / "client.pub").read_text().strip()
         def authorize(public_key=key):
-            reply = self.rpc("authorize", target="*", public_key=public_key)
-            self.assertEqual(set(reply), {"scope", "vms"}, reply)
-            self.assertEqual(reply["scope"], "*")
+            reply = self.rpc("authorize", public_key=public_key)
+            self.assertEqual(set(reply), {"vms"}, reply)
             return {v["name"]: v for v in reply["vms"]}
         def keys(name):
             return self.vm(name) / "home/.ssh/authorized_keys"
@@ -413,8 +412,8 @@ class Fleet(unittest.TestCase):
         self.wait_state("ready")
         self.wait_state("ready", "two")
         for bad in (key + "\n" + key, key + " extra", key[:-1], "bad", key.replace("AAAA", "BBBB")):
-            self.assertIn("error", self.rpc("authorize", target="*", public_key=bad))
-        self.assertIn("error", self.rpc("authorize", target="*", public_key=key, name="one"))
+            self.assertIn("error", self.rpc("authorize", public_key=bad))
+        self.assertIn("error", self.rpc("authorize", public_key=key, name="one"))
         for name in ("one", "two"):
             self.assertEqual(keys(name).read_text(), key + "\n")
         self.ok("stop", "two")
@@ -430,7 +429,7 @@ class Fleet(unittest.TestCase):
                 self.assertFalse(response["isError"], response)
                 return {v["name"]: v for v in json.loads(response["content"][0]["text"])["vms"]}
 
-            grants_by_name = call("authorize_ssh_key", target="*", public_key=key + " client@mac\n")
+            grants_by_name = call("authorize_ssh_key", public_key=key + " client@mac\n")
             inventory = call("list_vms")
         self.assertEqual(grants_by_name, {"one": {"name": "one", "status": "applied"},
                                           "two": {"name": "two", "status": "pending"}})
@@ -483,98 +482,67 @@ class Fleet(unittest.TestCase):
         self.assertFalse(keys("one").exists())
         self.assertFalse((self.store / "base-image/home").exists())
 
-    def test_scoped_keys_follow_clone_identity(self):
-        self.spec("shared-desktop", gui=True)
+    def test_fleet_keys(self):
+        self.spec("desktop", gui=True)
         self.boot()
         new_key(self.root / "client")
-        new_key(self.root / "owner")
         key = (self.root / "client.pub").read_text().strip()
-        owner = (self.root / "owner.pub").read_text().strip()
-        def change(op, target="one", public_key=key):
-            reply = self.rpc(op, target=target, public_key=public_key)
-            self.assertEqual(reply.get("scope"), target, reply)
-            return {row["name"]: row["status"] for row in reply["vms"]}
-        def listed(target, keys):
-            self.assertEqual(self.rpc("list_ssh_keys", target=target), {"scope": target, "keys": keys})
-        def installed(name="one"):
-            return self.vm(name) / "home/.ssh/authorized_keys"
-        for op in ("authorize", "revoke"):
-            self.assertIn("error", self.rpc(op, public_key=key))
-            self.assertIn("error", self.rpc(op, target="../one", public_key=key))
-            self.assertIn("error", self.rpc(op, target="missing", public_key=key))
-        self.assertIn("error", self.rpc("list_ssh_keys"))
-        self.assertEqual(change("authorize", "*", owner), {})
-        port = self.ok("create", blueprint="shared-desktop")
+        self.assertEqual(self.rpc("list_ssh_keys"), {"keys": []})
+        for target in ("one", "*"):
+            for op in ("authorize", "revoke"):
+                self.assertIn("error", self.rpc(op, target=target, public_key=key))
+            self.assertIn("error", self.rpc("list_ssh_keys", target=target))
+        self.assertEqual(self.rpc("list_ssh_keys"), {"keys": []})
+        self.ok("create", blueprint="desktop")
         self.ok("create", "two")
-        self.assertEqual(self.wait_state("ready")["mode"], "shared-desktop")
-        self.wait_state("ready", "two")
-        scoped = self.state / (self.vm() / ".swarm-id").read_text() / "authorized-ssh-keys"
-        for _ in range(2):
-            self.assertEqual(change("authorize"), {"one": "applied"})
-        self.assertEqual(scoped.stat().st_mode & 0o777, 0o600)
-        listed("*", [owner])
-        listed("one", [key])
-        listed("two", [])
-        self.assertEqual(installed().read_text().splitlines(), [owner, key])
-        self.assertEqual(installed("two").read_text().splitlines(), [owner])
-        for op in ("authorize", "revoke"):
-            self.assertIn("error", self.rpc(op, target="*", public_key=key))
-            self.assertIn("error", self.rpc(op, target="one", public_key=owner))
+        for name in ("one", "two"):
+            self.wait_state("ready", name)
+        def installed(name):
+            return self.vm(name) / "home/.ssh/authorized_keys"
+        def change(op):
+            rows = self.rpc(op, public_key=key)["vms"]
+            return {row["name"]: row["status"] for row in rows}
+        self.assertEqual(change("authorize"), {"one": "applied", "two": "applied"})
+        for name in ("one", "two"):
+            self.assertEqual(installed(name).read_text(), key + "\n")
         self.shutdown()
-        installed().unlink()
         self.boot()
+        self.assertEqual(self.rpc("list_ssh_keys"), {"keys": [key]})
         restored = self.wait_state("ready")
-        self.assertEqual(restored["mode"], "shared-desktop")
-        self.assertEqual(restored["ssh_keys"], "applied")
-        self.assertEqual(installed().read_text().splitlines(), [owner, key])
-        self.check_guest_login(server.public_vm(restored, "lab.local", {}), installed())
-        self.ok("stop")
-        self.assertEqual(change("revoke"), {"one": "pending"})
-        listed("one", [])
-        self.ok("start")
-        self.wait_state("ready")
-        self.assertEqual(installed().read_text().splitlines(), [owner])
-        self.assertEqual(change("revoke"), {"one": "applied"})
-        self.assertEqual(change("authorize"), {"one": "applied"})
-        self.assertEqual(change("revoke", "*", owner), {"one": "applied", "two": "applied"})
-        self.assertEqual(installed().read_text().splitlines(), [key])
+        self.check_guest_login(server.public_vm(restored, "lab.local", {}), installed("one"))
+        self.ok("stop", "two")
+        self.assertEqual(change("revoke"), {"one": "applied", "two": "pending"})
+        self.assertEqual(self.rpc("list_ssh_keys"), {"keys": []})
+        self.assertEqual(installed("one").read_text(), "")
+        self.ok("start", "two")
+        self.wait_state("ready", "two")
         self.assertEqual(installed("two").read_text(), "")
-        self.ok("delete")
-        self.assertFalse(scoped.exists())
-        self.assertEqual(self.ok("create", blueprint="shared-desktop"), port)
-        self.wait_state("ready")
-        listed("one", [])
-        self.assertFalse(installed().exists())
 
-    def test_shared_forwarding_lifetime(self):
+    def test_removed_blueprint_is_unavailable(self):
         self.spec("shared-desktop", gui=True)
-        self.env["SWARM_TAILSCALE_SOCKET"] = str(self.root / "tail.sock")
+        self.boot()
+        self.assertEqual(self.rpc("blueprints"), {"blueprints": ["auto"]})
+        self.assertEqual(self.rpc("create", name="one", blueprint="shared-desktop"),
+                         {"error": "unknown blueprint"})
+
+    def test_admin_forwarding_lifetime(self):
+        self.spec("desktop", gui=True)
+        self.env.update(SWARM_TAILSCALE_SOCKET=str(self.root / "tail.sock"), SWARM_TAILSCALE_ADMIN="1")
         shutil.copy(self.root / "ssh", self.root / "tailscale")
         self.boot()
-        new_key(self.root / "client")
-        key = (self.root / "client.pub").read_text().strip()
-        def change(op):
-            reply = self.rpc(op, target="one", public_key=key)
-            return reply["vms"][0]["status"]
-        port = self.ok("create", blueprint="shared-desktop")
+        port = self.ok("create", blueprint="desktop")
         self.assertEqual(self.wait_state("ready")["ssh_keys"], "unconfigured")
         pidfile = self.root / f"serve-{port}"
-        self.assertFalse(pidfile.exists())
         def serving():
             pid = eventually(lambda: int(pidfile.read_text()))
             os.kill(pid, 0)
             return pid
-        self.assertEqual(change("authorize"), "applied")
         pid = serving()
-        policy = self.vm() / "old-policy"
-        policy.touch()
-        self.assertEqual(change("revoke"), "policy_required")
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
-        pidfile.unlink()
-        policy.unlink()
-        self.assertEqual(change("authorize"), "applied")
-        pid = serving()
+        new_key(self.root / "client")
+        key = (self.root / "client.pub").read_text().strip()
+        for op in ("authorize", "revoke"):
+            self.assertEqual(self.rpc(op, public_key=key)["vms"][0]["status"], "applied")
+            self.assertEqual(serving(), pid)
         self.ok("stop")
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
@@ -588,80 +556,22 @@ class Fleet(unittest.TestCase):
         self.ok("delete")
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
-        pidfile.unlink()
-        self.assertEqual(self.ok("create"), port)
-        self.wait_state("ready")
-        self.assertEqual(self.rpc("authorize", target="*", public_key=key)["vms"][0]["status"], "applied")
-        self.assertFalse(pidfile.exists())
 
-    def test_scoped_keys_require_trusted_shared_desktop(self):
-        spec = self.spec("shared-desktop", gui=True)
-        self.enable_devin("desktop")
+    def test_key_limit(self):
         self.boot()
-        new_key(self.root / "client")
-        key = (self.root / "client.pub").read_text().strip()
-        def grant(target="one"):
-            return self.rpc("authorize", target=target, public_key=key)
-        self.ok("create", "private", blueprint="desktop")
-        self.wait_state("ready", "private")
-        self.assertIn("error", grant("private"))
-        self.ok("create", blueprint="shared-desktop")
-        self.wait_state("ready")
-        record = self.state / "one.vm"
-        saved = record.read_text()
-        for damaged in ("\n".join(saved.splitlines()[:4]) + "\n",
-                        saved.replace("shared-desktop-v1", "desktop-v1"),
-                        saved.replace("base-image", "next")):
-            record.write_text(damaged)
-            self.assertIn("error", grant())
-            self.shutdown()
-            self.boot()
-            self.assertEqual([v["name"] for v in self.rpc("list")["vms"]], ["private"])
-        self.shutdown()
-        record.write_text(saved)
-        self.boot()
-        self.wait_state("ready")
-        self.assertIn("error", grant("private"))
-        folder = self.state / (self.vm() / ".swarm-id").read_text()
-        grants = folder / "authorized-ssh-keys"
-        protected = folder / "exchange" / "authorized-ssh-keys"
-        protected.write_text("")
-        protected.chmod(0o600)
-        grants.symlink_to(protected)
-        self.assertIn("error", grant())
-        self.assertIn("error", self.rpc("list_ssh_keys", target="one"))
-        self.assertEqual(protected.read_text(), "")
-        grants.unlink()
-        self.assertEqual(grant()["vms"][0]["status"], "applied")
-        self.assertEqual(protected.read_text(), "")
-        spec.unlink()
-        self.assertIn("error", grant())
-        for _ in range(2):
-            reply = self.rpc("revoke", target="one", public_key=key)
-            self.assertEqual(reply["vms"][0]["status"], "applied")
-            self.assertEqual((self.vm() / "home/.ssh/authorized_keys").read_text(), "")
-        self.spec("shared-desktop", image="next", gui=True)
-        self.assertIn("error", self.rpc("create", name="wrong", blueprint="shared-desktop"))
-        self.assertIn("error", grant())
-
-    def test_scoped_key_limit_includes_global_keys(self):
-        self.spec("shared-desktop", gui=True)
-        self.boot()
-        self.ok("create", blueprint="shared-desktop")
+        self.ok("create")
         self.wait_state("ready")
         def key(n):
             blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes([n]) * 32
             return "ssh-ed25519 " + base64.b64encode(blob).decode()
-        global_keys = self.state / "authorized-ssh-keys"
-        global_keys.touch(mode=0o600)
-        global_keys.write_text("".join(key(i) + "\n" for i in range(49)))
-        reply = self.rpc("authorize", target="one", public_key=key(49))
+        registry = self.state / "authorized-ssh-keys"
+        registry.touch(mode=0o600)
+        registry.write_text("".join(key(i) + "\n" for i in range(49)))
+        reply = self.rpc("authorize", public_key=key(49))
         self.assertEqual(reply["vms"][0]["status"], "applied")
-        for target in ["one", "*"]:
-            self.assertEqual(self.rpc("authorize", target=target, public_key=key(50)),
-                             {"error": "too many SSH keys"})
-        self.assertEqual(len(global_keys.read_text().splitlines()), 49)
-        self.assertEqual(len((self.vm() / "home/.ssh/authorized_keys").read_text().splitlines()), 50)
+        self.assertEqual(self.rpc("authorize", public_key=key(50)), {"error": "too many SSH keys"})
+        self.assertEqual(self.rpc("list_ssh_keys"), {"keys": [key(i) for i in range(50)]})
+        self.assertEqual((self.vm() / "home/.ssh/authorized_keys").read_text(), registry.read_text())
 
     def test_registry_safety_and_revocation(self):
         self.boot()
@@ -673,15 +583,15 @@ class Fleet(unittest.TestCase):
         target = self.root / "protected"
         target.write_text("protected")
         grants.symlink_to(target)
-        self.assertIn("error", self.rpc("authorize", target="*", public_key=key))
+        self.assertIn("error", self.rpc("authorize", public_key=key))
         self.assertEqual(target.read_text(), "protected")
         grants.unlink()
         grants.write_text("")
         grants.chmod(0o644)
-        self.assertIn("error", self.rpc("authorize", target="*", public_key=key))
+        self.assertIn("error", self.rpc("authorize", public_key=key))
         grants.chmod(0o600)
         for _ in range(2):
-            self.assertEqual(self.rpc("authorize", target="*", public_key=key)["vms"][0]["status"], "applied")
+            self.assertEqual(self.rpc("authorize", public_key=key)["vms"][0]["status"], "applied")
             self.assertEqual(self.wait_state("ready")["ssh_keys"], "applied")
         installed = self.vm() / "home/.ssh/authorized_keys"
         self.assertEqual(installed.read_text(), key + "\n")
@@ -760,7 +670,6 @@ class Fleet(unittest.TestCase):
     def test_secret_skill(self):
         skill, cli = self.prepare_secret_skill()
         self.spec("desktop", gui=True)
-        self.spec("shared-desktop", gui=True)
         home = self.root / "guest"
         target = home / ".agents/skills/secrets-inspect/SKILL.md"
         command = home / ".local/bin/secrets-inspect"
@@ -768,7 +677,7 @@ class Fleet(unittest.TestCase):
         other.parent.mkdir(parents=True)
         other.write_text("preserve")
         self.boot()
-        for blueprint in ("shared-desktop", "desktop", "auto"):
+        for blueprint in ("desktop", "auto"):
             self.ok("create", blueprint=blueprint)
             self.wait_state("ready")
             args = self.worker()["args"]

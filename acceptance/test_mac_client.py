@@ -84,7 +84,7 @@ class ClientTest(unittest.TestCase):
         host_key = self.home / 'host.pub'
         subprocess.run(['ssh-keygen', '-qt', 'ed25519', '-N', '', '-f', host_key.with_suffix('')], check=True)
         pin = ' '.join(host_key.read_text().split()[:2])
-        reply = {'scope': '*', 'fingerprint': fingerprint, 'vms': []}
+        reply = {'fingerprint': fingerprint, 'vms': []}
 
         ssh = dict(hostname='lab.local', username='lume', host_key=pin)
         vm = dict(name='one', port=2201, mode='desktop', state='ready', ssh_keys='applied', ssh=ssh)
@@ -93,7 +93,7 @@ class ClientTest(unittest.TestCase):
             if tool == 'list_vms':
                 self.assertEqual(args, {})
                 return {'vms': [dict(name='two', port=2202, mode='desktop', state='stopped'), vm]}
-            self.assertEqual((tool, args), ('authorize_ssh_key', {'target': '*', 'public_key': public}))
+            self.assertEqual((tool, args), ('authorize_ssh_key', {'public_key': public}))
             return reply
 
         with redirect_stdout(io.StringIO()) as output:
@@ -147,14 +147,14 @@ class ClientTest(unittest.TestCase):
         self.assertNotIn('-p 2202', output.getvalue())
 
     def test_unavailable_ssh(self):
-        vm = dict(name='one', port=2201, mode='shared-desktop', state='ready', ssh_keys='failed')
+        vm = dict(name='one', port=2201, mode='desktop', state='ready', ssh_keys='failed')
 
         def call(tool):
             self.assertEqual(tool, 'list_vms')
             return {'vms': [vm]}
 
         with patch('subprocess.run') as run:
-            self.assertFalse(codex_http.check_login(codex_http.inventory(call, 'lab.local')['one']))
+            self.assertFalse(codex_http.check_login(vm))
             vm['ssh'] = {}
             with self.assertRaises(ValueError):
                 codex_http.inventory(call, 'lab.local')
