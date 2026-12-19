@@ -15,12 +15,51 @@ from mac_client import registered
 from swarm_config import load
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcp'))
-from server import fingerprint, guest_ssh, public_key, valid_grant, valid_port
+from server import fingerprint, public_key, slug, valid_port
+from guest_ssh import guest_ssh, validate_endpoint
 
 READ_ONLY = {'list_hosts', 'list_blueprints', 'list_vms', 'list_ssh_keys'}
 LIFECYCLE = {'create_vm', 'start_vm', 'stop_vm', 'reset_vm', 'delete_vm'}
 SECRET_TOOLS = {'set_secret', 'get_secret', 'list_secrets', 'delete_secret'}
 TOOLS = READ_ONLY | LIFECYCLE | SECRET_TOOLS | {'authorize_ssh_key', 'revoke_ssh_key'}
+
+
+def inventory(call, host):
+    vms = {}
+    ports = set()
+    for vm in call('list_vms')['vms']:
+        if (not isinstance(vm, dict) or not slug(vm.get('name')) or vm['name'] in vms
+                or not valid_port(vm.get('port')) or vm['port'] in ports):
+            raise ValueError('Invalid or duplicate VM name or port')
+        fields = {'name', 'mode', 'state', 'port'}
+        if vm.get('state') == 'ready':
+            fields.add('ssh_keys')
+            blocked = vm.get('mode') == 'shared-desktop' and vm.get('ssh_keys') != 'applied'
+            if not blocked and ('ssh' in vm or not host.endswith('.ts.net')):
+                fields.add('ssh')
+                validate_endpoint(vm.get('ssh'))
+                if vm['ssh']['hostname'] != host:
+                    raise ValueError('SSH hostname does not match the registered Host')
+        if set(vm) != fields:
+            raise ValueError('Unexpected VM fields')
+        ports.add(vm['port'])
+        vms[vm['name']] = vm
+    return vms
+
+
+def check_login(vm, identity=None):
+    if not vm or 'ssh' not in vm or vm['ssh_keys'] != 'applied':
+        return False
+    args = guest_ssh(vm)
+    if identity is not None:
+        args[1:1] = ['-oIdentitiesOnly=yes', '-i', str(identity)]
+    print(shlex.join(args))
+    try:
+        result = subprocess.run([args[0], '-oBatchMode=yes', *args[1:], '/usr/bin/id', '-un'],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=12, check=True)
+        return result.stdout == b'lume\n'
+    except subprocess.SubprocessError:
+        return False
 
 
 def authorize(call, path, host):
@@ -37,44 +76,25 @@ def authorize(call, path, host):
     if not identity.is_file():
         identity = path
     failed = []
-    tailscale = host.endswith('.ts.net')
-    control = Path.home() / '.swarm-heart/tailscale/control.sock'
+    vms = inventory(call, host)
     for row in reply['vms']:
-        # Rebuild SSH arguments locally. Never execute commands supplied by an endpoint.
-        if not isinstance(row, dict):
+        if (not isinstance(row, dict) or set(row) != {'name', 'status'} or not slug(row['name'])
+                or row['status'] not in ('pending', 'applied', 'policy_required', 'failed')):
             raise ValueError('Invalid VM response')
-        vm = row.copy()
-        if vm.get('status') == 'applied':
-            vm.pop('command', None)
-            vm.pop('host_key_fingerprint', None)
-        if not valid_grant(vm):
-            raise ValueError('Invalid VM response')
-        if vm['status'] == 'pending':
-            print(vm['name'], 'pending. Use list_vms for the SSH command once ready.')
+        name, status = row['name'], row['status']
+        if status == 'pending':
+            print(name, 'pending. Check list_vms once ready.')
             continue
-        if vm['status'] != 'applied':
-            hint = ('Ask an admin to update the Guest SSH policy.' if vm['status'] == 'policy_required'
+        if status == 'applied':
+            if check_login(vms.get(name), identity):
+                print(name, 'verified')
+                continue
+            print(name, 'unverified. Check list_vms or try interactive SSH.')
+        else:
+            hint = ('Ask an admin to update the Guest SSH policy.' if status == 'policy_required'
                     else 'Check the Host diagnostics and retry.')
-            print(vm['name'], vm['status'], hint)
-            failed.append(vm['name'])
-            continue
-        if row.get('host_key_fingerprint') != fingerprint(vm['host_key']):
-            raise ValueError('Invalid VM host key fingerprint')
-        args = guest_ssh(host, vm, tailscale=tailscale)
-        if tailscale and control.is_socket():
-            args.insert(1, '-oProxyCommand=/opt/homebrew/bin/tailscale --socket=' +
-                        shlex.quote(str(control)) + ' nc %h %p')
-        args[1:1] = ['-oIdentitiesOnly=yes', '-i', str(identity)]
-        try:
-            result = subprocess.run([args[0], '-oBatchMode=yes', *args[1:], '/usr/bin/id', '-un'],
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=12, check=True)
-            verified = result.stdout == b'lume\n'
-        except subprocess.SubprocessError:
-            verified = False
-        if not verified:
-            failed.append(vm['name'])
-        print(vm['name'], 'verified' if verified else 'unverified. Try interactive SSH.')
-        print(shlex.join(args))
+            print(name, status, hint)
+        failed.append(name)
     if failed:
         raise RuntimeError('SSH access unverified for ' + ', '.join(failed))
 
@@ -123,27 +143,6 @@ def verify(proc, site, host, lifecycle, ssh_key=None, check_vm=False):
             raise RuntimeError(tool, 'tool error')
         return json.loads(result['content'][0]['text'])
 
-    def inventory():
-        vms = call('list_vms')['vms']
-        if not all(valid_port(vm.get('port')) for vm in vms) or len({vm['port'] for vm in vms}) != len(vms):
-            raise RuntimeError('Invalid or duplicate VM port')
-        for vm in vms:
-            if vm['state'] == 'ready':
-                key = public_key(vm.get('host_key'))
-                if key != vm['host_key'] or fingerprint(key) != vm.get('host_key_fingerprint'):
-                    raise RuntimeError('Invalid VM host key')
-            blocked = vm['mode'] == 'shared-desktop' and vm.get('ssh_keys') != 'applied'
-            if vm['state'] == 'ready' and not blocked:
-                args = shlex.split(vm['command'])
-                if (args[0] != '/usr/bin/ssh' or args[-1] != f'lume@{host}'
-                        or args[args.index('-p') + 1] != str(vm['port'])
-                        or not any(arg.startswith('-oKnownHostsCommand=/bin/echo ') and arg.endswith(' ' + key)
-                                   for arg in args)):
-                    raise RuntimeError('Invalid direct SSH command')
-            elif 'command' in vm or 'tailscale_command' in vm:
-                raise RuntimeError('Unexpected SSH command for an unavailable Guest')
-        return {vm['name']: vm for vm in vms}
-
     if ssh_key:
         return authorize(call, ssh_key, host)
     if site.host_id not in call('list_hosts')['hosts']:
@@ -152,12 +151,14 @@ def verify(proc, site, host, lifecycle, ssh_key=None, check_vm=False):
     if 'desktop' not in call('list_blueprints')['blueprints']:
         raise RuntimeError('Missing blueprint desktop')
     print('list_blueprints: desktop')
-    before = inventory()
+    before = inventory(call, host)
     print('list_vms: VM count', len(before))
     if check_vm:
         if site.vm_name not in before:
             raise RuntimeError('Configured VM is missing')
-        print('Configured VM:', before[site.vm_name]['state'])
+        if not check_login(before[site.vm_name]):
+            raise RuntimeError('SSH access unverified for ' + site.vm_name)
+        print(site.vm_name, 'SSH login verified as lume')
     if not lifecycle:
         return
     name = 'http-check-' + secrets.token_hex(6)
@@ -169,7 +170,7 @@ def verify(proc, site, host, lifecycle, ssh_key=None, check_vm=False):
         deadline = time.monotonic() + 180
         last = None
         while time.monotonic() < deadline:
-            vm = inventory()[name]
+            vm = inventory(call, host)[name]
             if vm['port'] != port:
                 raise RuntimeError('VM port changed')
             if vm['mode'] != 'desktop':
@@ -189,23 +190,24 @@ def verify(proc, site, host, lifecycle, ssh_key=None, check_vm=False):
         raise TimeoutError(state)
 
     created = call('create_vm', name=name)
-    if created.get('ok') is not True:
-        raise RuntimeError('Unexpected create response')
     try:
-        port = created.get('port')
-        if not valid_port(port):
-            raise RuntimeError('Invalid SSH port')
-        command = wait('ready')['command']
+        if set(created) != {'port'} or not valid_port(created['port']):
+            raise RuntimeError('Unexpected create response')
+        port = created['port']
+        ssh = wait('ready').get('ssh')
+        if not ssh:
+            raise RuntimeError('Missing SSH endpoint')
         for tool, state in [('stop_vm', 'stopped'), ('reset_vm', 'stopped'), ('start_vm', 'ready')]:
             args = {'confirm': name} if tool == 'reset_vm' else {}
-            if call(tool, name=name, **args) != {'ok': True, 'port': port}:
+            if call(tool, name=name, **args) != {'port': port}:
                 raise RuntimeError('Unexpected lifecycle response')
             vm = wait(state)
-            if state == 'ready' and vm['command'] != command:
-                raise RuntimeError('SSH command changed after reset')
+            if state == 'ready' and vm.get('ssh', {}).get('host_key') != ssh['host_key']:
+                raise RuntimeError('SSH host key changed after reset')
     finally:
-        call('delete_vm', name=name, confirm=name)
-        if set(inventory()) != set(before):
+        if call('delete_vm', name=name, confirm=name) != {}:
+            raise RuntimeError('Unexpected delete response')
+        if set(inventory(call, host)) != set(before):
             raise RuntimeError('Inventory changed')
         print('Confirmed deletion and restored inventory')
     try:
@@ -219,7 +221,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke', action='store_true', help='read-only inventory (default)')
-    mode.add_argument('--check-vm', action='store_true', help='also check the configured VM name')
+    mode.add_argument('--check-vm', action='store_true', help='verify SSH login to the configured VM with the MCP host key')
     mode.add_argument('--lifecycle', action='store_true', help='create, reset and delete a temporary VM')
     mode.add_argument('--authorize-ssh', type=Path, nargs='?', metavar='KEY.pub',
                       const=Path.home() / '.ssh/id_ed25519.pub',

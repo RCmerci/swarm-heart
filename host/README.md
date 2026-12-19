@@ -131,7 +131,7 @@ The Host checks the clone directory, ownership marker, Lume name, storage, OS, s
 
 Keep the Host TUN active and allow DNS and HTTPS from the VM network. Guests use DHCP and the NAT gateway for DNS. The Host routes outbound traffic according to its current routing table. The daemon does not set a proxy or select a specific `utun` interface. A ready VM has passed SSH checks. Verify internet access separately after creating or restarting a clone.
 
-Authorize the client key and run the direct SSH command from the `demo` row of `list_vms`. In the Guest shell, run the following with explicit proxies disabled.
+Authorize the client key and [connect to the Guest](../README.md#connect-to-a-guest-on-its-ssh-port) using the `demo` row of `list_vms`. In the Guest shell, run the following with explicit proxies disabled.
 
 ```sh
 curl -q --noproxy '*' -fsSL --max-time 20 -o /dev/null \
@@ -166,17 +166,17 @@ Install the built executable at `~/.local/bin/swarm-host` and the trusted bluepr
 
 The generated Host LaunchAgent sets `SWARM_SSH_INTERFACE` from `lan_interface`. The default is `lo0` for local access. The daemon checks the local destination of each connection against the current IPv4 address of that interface. While the interface has no IPv4 address, the ports stay reserved and connections close without reaching a Guest.
 
-Use the SSH command from the authenticated `list_vms` response. It pins the host key for that clone. When the Host receives a new DHCP lease, reconnect by hostname using the same port. Existing TCP sessions may disconnect.
+Use the `ssh` object and `port` from the authenticated `list_vms` response. Pin the clone’s Ed25519 key from `ssh.host_key`. When the Host receives a new DHCP lease, reconnect by hostname using the same port. Existing TCP sessions may disconnect.
 
 The Host reserves an available TCP port from 2201 through 2299 for each clone. It stores the number at `$SWARM_HOST_DIR/<id>/ssh-port` outside the Guest exchange. A stopped VM keeps its reservation. The daemon restores recorded reservations before assigning new ports. If another process owns a recorded port, resolve the conflict and restart the daemon. Check `list_vms` for the VM state and port.
 
 Only a ready VM receives traffic. The daemon runs the macOS system tool `/usr/bin/nc` for each connection to TCP 22 at the verified Guest address. It permits up to eight simultaneous connections per VM. It closes additional connections and rejects traffic while the VM is offline. A stop or address change closes existing sessions. The next successful readiness check enables forwarding to the current address. Deleting the VM releases the reservation.
 
-The RPC and MCP results for create, start, stop, and reset include `port` alongside `ok`. The list and key authorization results include `port` on each VM. A successful delete returns `{"ok":true}`.
+For create, start, stop, and reset, private RPC returns `ok` and `port`. MCP returns only `port`. A successful delete returns `{"ok":true}` over RPC and `{}` over MCP.
 
 ## Guest SSH grants
 
-The client authenticates directly to the Guest on the mapped port. The generated command uses the clone alias and its pinned Ed25519 public key.
+The client authenticates directly to the Guest on the mapped port. MCP reports each affected VM by name and sync status. Use `list_vms` for connection details.
 
 Use the private RPC with an explicit target. MCP strips the client key comment.
 The Host sends the public key set over its SSH connection to the verified Guest.
@@ -229,7 +229,7 @@ MCP 默认显式选择 `desktop`。直接调用 Host RPC 时可以在 `create` �
 
 `auto.yaml` sets `gui: false`. Only new `auto` clones receive the `auto-v1` registration and start with `--no-display`. SSH checks, enrollment and recovery retry asynchronously. A successful create does not imply readiness. Existing records retain their original blueprint name. Only `mode=desktop` indicates a desktop. `auto` and the historical `terminal` mode provide terminal access.
 
-With the supplied files, `blueprints` returns `{"blueprints":["auto","desktop"]}`. Ready `list` rows include `port`, `ip`, `alias`, `host_key` and the latest `ssh_keys` status. MCP computes `host_key_fingerprint` and builds the direct SSH command with that key. The IP is empty until ready. Four workers handle requests of up to 4096 bytes with a five-second read timeout. The Host manages up to 32 VMs. Concurrent changes return `busy`. A failed operation can leave a running VM in `failed`. Fix the configuration before stopping and starting it again. Deletion stops the VM first.
+With the supplied files, `blueprints` returns `{"blueprints":["auto","desktop"]}`. Ready `list` rows include `port`, `ip`, `alias`, `host_key` and the latest `ssh_keys` status. MCP keeps the Guest IP and internal alias private. Clients build their own SSH commands. The IP is empty until ready. Four workers handle requests of up to 4096 bytes with a five-second read timeout. The Host manages up to 32 VMs. Concurrent changes return `busy`. A failed operation can leave a running VM in `failed`. Fix the configuration before stopping and starting it again. Deletion stops the VM first.
 
 ### Disk reset
 

@@ -15,7 +15,6 @@ import os
 import re
 import secrets
 import select
-import shlex
 import stat
 import subprocess
 import sys
@@ -50,8 +49,9 @@ TOOLS = {
     'list_hosts': ('List configured host IDs.', ()),
     'list_blueprints': ('List available blueprints.', ('host',)),
     'list_vms': (
-        'List VM ports. Ready VMs report their Ed25519 host key, SHA256 fingerprint and ssh_keys sync status. '
-        'Check ssh_keys before login. Use the pinned SSH command or give remote users tailscale_command when present.',
+        'List VMs and their ports. Ready VMs report ssh_keys sync status. Check it before login. '
+        'When ssh is present, connect to ssh.hostname as ssh.username on the VM port and pin ssh.host_key. '
+        'Remote clients can use ssh.tailscale_hostname when present.',
         ('host',)),
     'create_vm': ('Clone and boot a new VM. Defaults to desktop.', ('host', 'name', 'blueprint')),
     'start_vm': ('Start a stopped VM.', ('host', 'name')),
@@ -65,9 +65,9 @@ TOOLS = {
         'Grant SSH as lume on one shared-desktop clone. All clones can read fleet secrets. '
         'Name a VM for scoped access. Only use * for explicit admin access to all current and future VMs. '
         'Use the Ed25519 .pub file from the intended client. Never send a private key. '
-        'Show the user key fingerprint and the SSH command pinned to each applied VM host key. '
+        'Show the user key fingerprint and each VM status. '
         'Pending VMs receive the key when ready. For policy_required, an admin must update the Guest SSH policy. '
-        'Report failed VMs separately. Use list_vms for commands after boot.',
+        'Report failed VMs separately. Use list_vms for SSH connection details.',
         ('host', 'target', 'public_key')),
     'revoke_ssh_key': (
         'Remove one SSH grant from its original scope. Use * to revoke a global grant. '
@@ -202,10 +202,9 @@ def secret_operation(tool, args):
                     raise Failure('Unknown secret')
                 elif len(versions) >= SECRET_LIMIT:
                     raise Failure('Secret limit reached')
-                result = {'ok': True}
                 if tool == 'set_secret':
                     record = {field: args[field] for field in ('name', 'description', 'value')}
-                    result = secret_metadata(record)
+                    secret_metadata(record)
                     # VirtioFS can keep serving the old inode after a same-path replacement.
                     last = int(files[-1].split('.')[1]) if files else 0
                     generation = max(time.time_ns(), last + 1)
@@ -214,7 +213,7 @@ def secret_operation(tool, args):
                     publish_secret(root, directory, record, f'{name}.{generation:020d}.json')
                 for filename in files:
                     os.unlink(filename, dir_fd=directory)
-                return result
+                return {}
     except (OSError, ValueError, RecursionError):
         raise Failure('Secret store unavailable or invalid') from None
 
@@ -230,19 +229,6 @@ def fingerprint(key):
     blob = base64.b64decode(key.split()[1])
     digest = hashlib.sha256(blob).digest()
     return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
-
-
-def guest_ssh(host, vm, *, tailscale=False):
-    if not valid_destination(vm) or (tailscale and not re.fullmatch(TAILNET_HOST, host)):
-        raise ValueError('Invalid SSH destination')
-    alias = vm['alias']
-    return ['/usr/bin/ssh', '-4', '-F', '/dev/null', '-oPreferredAuthentications=publickey',
-            '-oConnectTimeout=10', '-p', str(vm['port']), '-oForwardAgent=no',
-            '-oStrictHostKeyChecking=yes', '-oHostKeyAlgorithms=ssh-ed25519', '-oPubkeyAcceptedAlgorithms=ssh-ed25519',
-            '-oUserKnownHostsFile=/dev/null', '-oGlobalKnownHostsFile=/dev/null',
-            '-oVerifyHostKeyDNS=no', '-oUpdateHostKeys=no', '-oHostKeyAlias=' + alias,
-            '-oKnownHostsCommand=/bin/echo ' + alias + ' ' + vm['host_key'],
-            'lume@' + host]
 
 
 def exchange(argv, payload, timeout):
@@ -293,6 +279,22 @@ def tailscale_endpoints():
         return {}
 
 
+def public_vm(vm, host, endpoints):
+    row = {key: vm[key] for key in ('name', 'mode', 'state', 'port')}
+    if vm['state'] != 'ready':
+        return row
+    row['ssh_keys'] = vm['ssh_keys']
+    if vm['mode'] == 'shared-desktop' and vm['ssh_keys'] != 'applied':
+        return row
+    tailnet = endpoints.get(str(vm['port']))
+    if host.endswith('.ts.net') and tailnet != host:
+        return row
+    row['ssh'] = {'hostname': host, 'username': 'lume', 'host_key': vm['host_key']}
+    if tailnet and tailnet != host:
+        row['ssh']['tailscale_hostname'] = tailnet
+    return row
+
+
 def rpc(host, request):
     argv = [str(Path.home() / '.local/bin/swarm-host'), 'rpc']
     data = exchange(argv, (json.dumps(request) + '\n').encode(), 300 if request['op'] == 'reset' else 50)
@@ -320,22 +322,8 @@ def rpc(host, request):
         elif op == 'list':
             items = result.get('vms')
             if set(result) == {'vms'} and isinstance(items, list) and len(items) <= 32 and all(map(valid_vm, items)):
-                endpoints = tailscale_endpoints() if items else {}
-                for vm in items:
-                    if vm['state'] == 'ready':
-                        shared = vm['mode'] == 'shared-desktop'
-                        if not shared or vm['ssh_keys'] == 'applied':
-                            name = endpoints.get(str(vm['port']))
-                            if name:
-                                vm['tailscale_command'] = shlex.join(guest_ssh(name, vm, tailscale=True))
-                            if host.endswith('.ts.net'):
-                                if name == host:
-                                    vm['command'] = vm['tailscale_command']
-                            else:
-                                vm['command'] = shlex.join(guest_ssh(host, vm))
-                        vm['host_key_fingerprint'] = fingerprint(vm['host_key'])
-                        del vm['alias']
-                return {'vms': items}
+                endpoints = tailscale_endpoints() if any(vm['state'] == 'ready' for vm in items) else {}
+                return {'vms': [public_vm(vm, host, endpoints) for vm in items]}
         elif op == 'list_ssh_keys':
             keys = result.get('keys')
             if (set(result) == {'scope', 'keys'} and result['scope'] == request['target']
@@ -352,17 +340,14 @@ def rpc(host, request):
                     and len({item['name'] for item in items}) == len(items)
                     and len({item['port'] for item in items}) == len(items)
                     and (target == '*' or len(items) == 1 and items[0]['name'] == target)):
-                for item in items:
-                    if item['status'] == 'applied':
-                        item['host_key_fingerprint'] = fingerprint(item['host_key'])
-                        if op == 'authorize':
-                            item['command'] = shlex.join(guest_ssh(host, item, tailscale=host.endswith('.ts.net')))
-                return {'scope': target, 'fingerprint': fingerprint(request['public_key']), 'vms': items}
+                return {'scope': target, 'fingerprint': fingerprint(request['public_key']),
+                        'vms': [{'name': item['name'], 'status': item['status']} for item in items]}
         elif result.get('ok') is True:
-            if op == 'delete':
-                return {'ok': True}
-            if valid_port(result.get('port')):
-                return {'ok': True, 'port': result['port']}
+            if op == 'delete' and set(result) == {'ok'}:
+                return {}
+            if (op in ('create', 'start', 'stop', 'reset')
+                    and set(result) == {'ok', 'port'} and valid_port(result['port'])):
+                return {'port': result['port']}
     except (ValueError, RecursionError):
         pass
     raise Failure('Invalid Host RPC response')

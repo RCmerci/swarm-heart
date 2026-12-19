@@ -37,7 +37,7 @@ Edit the file before deployment. The [example](config.example.json) restricts LA
 | `client_name` | Administrator's Mac name in Tailscale |
 | `tailnet_hostname` | Full Host MagicDNS name without the trailing dot, or `null` |
 | `tailnet_admin` | Enable the separate admin MCP listener and forward all ready VM SSH ports on Tailscale |
-| `vm_name` | VM to look up with the read-only `--check-vm` command |
+| `vm_name` | VM to verify with the read-only SSH check `--check-vm` |
 | `image` | Expected CPU count, memory and disk size in GiB, plus optional private inventory notes |
 
 On the Host, run `python3 swarm_config.py check-image` to compare the profile with the sealed Lume image. Clones inherit their resources from the image. Editing the profile leaves existing disks and VM settings unchanged. Use `python3 swarm_config.py get image` to inspect the local inventory.
@@ -106,7 +106,7 @@ Run the commands from the repository root with Python 3.9+ and the official Code
 
 The read-only check verifies the full MCP tool set and queries `list_hosts`, `list_blueprints` and `list_vms`. Expect the configured Host ID, `desktop` and zero or more VMs. Omitting the flag also runs the read-only check. Run the isolated client tests with `python3 -B acceptance/test_mac_client.py` (requires OpenSSL and Codex CLI).
 
-To check that the VM named in the private profile appears in the inventory, run `python3 -B acceptance/codex_http.py --check-vm`. The inventory checks accept only the configured LAN endpoint or an explicitly enabled Tailscale administrator endpoint with its matching token variable.
+To verify SSH login as `lume` on the VM named in the private profile, run `python3 -B acceptance/codex_http.py --check-vm`. The inventory checks accept only the configured LAN endpoint or an explicitly enabled Tailscale administrator endpoint with its matching token variable.
 
 ## Share VM access over Tailscale
 
@@ -117,7 +117,7 @@ A named grant ends with that clone. A global grant covers every current and futu
 
 ## Connect to a Guest on its SSH port
 
-Ask Codex to authorize this Mac's SSH public key on the configured Host for all current and future VMs and show the SSH command for the desired VM. The client reads `~/.ssh/id_ed25519.pub` and calls `authorize_ssh_key` with `host`, `target: "*"`, and `public_key`. The server accepts one OpenSSH Ed25519 public key and discards its comment. Keep the private key on the client.
+Ask Codex to authorize this Mac's SSH public key on the configured Host for all current and future VMs and check the grant status. The client reads `~/.ssh/id_ed25519.pub` and calls `authorize_ssh_key` with `host`, `target: "*"`, and `public_key`. The server accepts one OpenSSH Ed25519 public key and discards its comment. Keep the private key on the client.
 
 To run the same operation from the repository root and check each applied login, use the registered Codex environment.
 
@@ -127,20 +127,39 @@ python3 -B acceptance/codex_http.py --authorize-ssh
 
 For a different identity, append its `.pub` path. The check uses batch mode and expects `id -un` to return `lume`. Load encrypted keys into your local SSH agent first, or use the printed interactive command to enter the passphrase locally. The check exits with an error for a blocked policy, a failed installation or an unsuccessful login. Pending VMs can finish later.
 
-The result includes the client's SHA256 fingerprint, `scope: "*"` and one row per registered VM. Each applied row includes the VM's `host_key` and `host_key_fingerprint`. The Host saves the grant even with no VMs. Repeating the same grant retries installation without duplicating the key.
+Both SSH grant tools return the client key's SHA256 `fingerprint`, the `scope`, and a `vms` array of `name` and `status` pairs. The Host saves the grant even with no VMs. Repeating the same grant retries installation without duplicating the key.
 
 | Status | Meaning |
 | --- | --- |
-| `applied` | The Guest installed the key. Use the returned `command` to authenticate as `lume`. |
+| `applied` | The Guest installed the key. Call `list_vms` for connection details. |
 | `pending` | The Host will sync the key when the VM becomes ready. |
 | `policy_required` | Verify the [Guest SSH policy](guest/README.md) and the source image before retrying. |
 | `failed` | Check VM ownership, network, SSH and file permissions. The Host processes other VMs independently. |
 
-For subsequent logins, call `list_vms` and copy the ready VM's `command`. Check `ssh_keys` for the last sync status. `unconfigured` means this Host has no key registry. The command uses only the Ed25519 key in the authenticated MCP response. It ignores local SSH configuration and leaves `known_hosts` unchanged. It connects directly to the mapped port on the configured LAN hostname. The `ip` field is private to the NAT network. No Host login is needed.
+Call `list_vms` over authenticated MCP. A ready VM can return this connection record.
 
-For a client that implements SSH directly, read `host_key` and `host_key_fingerprint` from the ready VM row over the trusted MCP connection. Check the server's Ed25519 key against that exact key during the SSH handshake. Stop on any mismatch. Keep the user's private key on the device.
+```json
+{
+  "vms": [{
+    "name": "demo",
+    "mode": "desktop",
+    "state": "ready",
+    "port": 2201,
+    "ssh_keys": "applied",
+    "ssh": {
+      "hostname": "lab.example.ts.net",
+      "username": "lume",
+      "host_key": "ssh-ed25519 <base64>"
+    }
+  }]
+}
+```
 
-The port stays assigned across stops, restarts and IP changes. After deletion the Host can reuse it. Get a fresh command for a replacement VM, which has its own identity and receives the registered keys automatically.
+A VM keeps its port across stops and resets. Until it is ready, the row contains only `name`, `mode`, `state`, and `port`. Check `ssh_keys` for the latest sync result. The value `unconfigured` means the Host has no key registry. Shared desktops require an applied grant sync before MCP publishes `ssh`. The Tailscale endpoint also requires an active port forward.
+
+Connect to `ssh.hostname` as `ssh.username` on `port`. A LAN response can also include a distinct `ssh.tailscale_hostname` for remote clients. Pin the exact Ed25519 key in `ssh.host_key` during the SSH handshake. Reject a mismatch. After deletion the Host can reuse the port. Fetch a new record for a replacement VM.
+
+The [Mac client](acceptance/guest_ssh.py) builds the SSH command locally. It pins the key without changing `known_hosts` and uses the [userspace Tailscale socket](deploy/tailscale.md#connect-with-ssh) when available.
 
 Anyone with the MCP token can grant persistent access to current and future VMs, including credentials available to `lume`. Rotating the token leaves grants in place. See [Host operations](host/README.md#guest-ssh-grants) for revocation.
 
@@ -152,9 +171,13 @@ Run this check from the LAN so the raw TCP checks can reach the configured LAN h
 
 ## Operations
 
-Use list_hosts, list_blueprints and list_vms to inspect the fleet. create_vm defaults to desktop (direct Host RPC still defaults to auto). Names use 1–48 lowercase ASCII letters, digits or internal hyphens. Poll list_vms after create_vm or start_vm. Ready means SSH is available, not that Devin has signed in. Use the direct SSH command in the ready VM's row. Use stop_vm to stop a clone. Obtain approval before `reset_vm` or `delete_vm` and repeat the exact name in `confirm`.
+Use `list_hosts`, `list_blueprints`, and `list_vms` to inspect the fleet. VM names use 1–48 lowercase ASCII letters, digits, or internal hyphens. The default blueprint is `desktop` for MCP and `auto` for direct Host RPC.
 
-`reset_vm(host="logseq1", name="demo", confirm="demo")` permanently replaces the disk with a fresh copy of the current image named in the VM registration. This erases local data, software changes, manual SSH settings and login sessions. The VM keeps its SSH host key, alias, port and managed access grants. An active VM restarts. Wait for `list_vms` to report `ready` and check `ssh_keys` before reconnecting with the same command. A stopped VM stays stopped.
+Check MCP `isError` before reading a result. The tools `create_vm`, `start_vm`, `stop_vm`, and `reset_vm` return only `port`. A successful `delete_vm` returns `{}`.
+
+Poll `list_vms` after creating or starting a VM. The `ready` state describes Guest SSH readiness. Check Devin sign-in separately. Obtain approval before `reset_vm` or `delete_vm` and repeat the exact VM name in `confirm`.
+
+`reset_vm(host="logseq1", name="demo", confirm="demo")` permanently replaces the disk with a fresh copy of the current image named in the VM registration. This erases local data, software changes, manual SSH settings and login sessions. The VM keeps its SSH host key, alias, port and managed access grants. An active VM restarts. Wait for `list_vms` to report `ready` and check `ssh_keys` before reconnecting. A stopped VM stays stopped.
 
 The stateless endpoint accepts one JSON-RPC message per POST, with Content-Length and application/json. Notifications return empty 202. Supported versions: 2025-03-26, 2025-06-18 and 2025-11-25. The Host header must match the listener’s configured hostname and port 8443. An Origin header must match the HTTPS origin. Limits: eight active connections, 8 s socket timeout, 12 s HTTP read deadline, 64 KiB body/RPC output/JSON response, 50 s RPC deadline (300 s for disk reset). Excess connections close. After interruption or timeout inspect inventory before retrying; the daemon may still finish a mutation. If acceptance is interrupted, reconcile only its printed temporary name.
 

@@ -20,7 +20,9 @@ import uuid
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "mcp"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "acceptance"))
 import server
+from guest_ssh import guest_ssh
 
 HOST = Path(sys.argv.pop(1)).resolve()
 LAUNCHD = "--launchd" in sys.argv
@@ -171,7 +173,7 @@ class Fleet(unittest.TestCase):
                                    *options, getpass.getuser() + "@127.0.0.1", "/usr/bin/id", "-un"],
                                   capture_output=True, text=True, timeout=10)
 
-        command = server.guest_ssh("lab.local", row)
+        command = guest_ssh(row)
         self.assertEqual(command[-1], "lume@lab.local")
         self.assertEqual(command[command.index("-p") + 1], str(row["port"]))
 
@@ -421,30 +423,29 @@ class Fleet(unittest.TestCase):
         binary.parent.mkdir(parents=True)
         binary.symlink_to(HOST)
         with patch.dict(os.environ, self.env):
-            response = server.handle({"lab": "lab.local"}, {
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "authorize_ssh_key",
-                           "arguments": {"host": "lab", "target": "*", "public_key": key + " client@mac\n"}}})
-        self.assertFalse(response["result"]["isError"], response)
-        rows = json.loads(response["result"]["content"][0]["text"])["vms"]
-        result = {row["name"]: row for row in rows}
-        command = result["one"].pop("command")
-        self.assertIn("lume@lab.local", command)
-        self.assertIn(f"-p {one} ", command)
-        self.assertNotIn("ProxyCommand", command)
-        generation = (self.vm() / ".swarm-id").read_text()
-        public = self.vm() / "host.pub"
-        self.assertEqual(result["one"].pop("host_key_fingerprint"), keygen("-lf", public).split()[1])
-        self.assertEqual(result["one"], dict(name="one", port=one, status="applied", ip="192.0.2.2",
-                                             alias=f"sh-vm-one-{generation}.swarm",
-                                             host_key=public.read_text().strip()))
-        self.assertEqual(result["two"], dict(name="two", status="pending", port=two))
+            def call(tool, **args):
+                response = server.handle({"lab": "lab.local"}, {
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": tool, "arguments": {"host": "lab", **args}}})["result"]
+                self.assertFalse(response["isError"], response)
+                return {v["name"]: v for v in json.loads(response["content"][0]["text"])["vms"]}
+
+            grants_by_name = call("authorize_ssh_key", target="*", public_key=key + " client@mac\n")
+            inventory = call("list_vms")
+        self.assertEqual(grants_by_name, {"one": {"name": "one", "status": "applied"},
+                                          "two": {"name": "two", "status": "pending"}})
+        self.assertEqual(inventory["one"]["port"], one)
+        self.assertEqual(inventory["one"]["ssh"]["host_key"], (self.vm() / "host.pub").read_text().strip())
+        self.assertEqual(inventory["two"]["port"], two)
+        self.assertNotIn("ssh", inventory["two"])
         self.assertEqual(keys("two").read_text(), key + "\n")
         self.assertEqual(keys("one").read_text(), key + "\n")
-        self.check_guest_login(result["one"], keys("one"))
+        self.check_guest_login(inventory["one"], keys("one"))
         self.assertEqual(keys("one").stat().st_mode & 0o777, 0o600)
         self.assertEqual(keys("one").parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(authorize(), result)
+        result = authorize()
+        self.assertEqual({name: row["status"] for name, row in result.items()},
+                         {"one": "applied", "two": "pending"})
         new_key(self.root / "another")
         second = (self.root / "another.pub").read_text().strip()
         self.assertEqual(authorize(second), result)
@@ -526,7 +527,7 @@ class Fleet(unittest.TestCase):
         self.assertEqual(restored["mode"], "shared-desktop")
         self.assertEqual(restored["ssh_keys"], "applied")
         self.assertEqual(installed().read_text().splitlines(), [owner, key])
-        self.check_guest_login(restored, installed())
+        self.check_guest_login(server.public_vm(restored, "lab.local", {}), installed())
         self.ok("stop")
         self.assertEqual(change("revoke"), {"one": "pending"})
         listed("one", [])

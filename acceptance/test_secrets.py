@@ -64,7 +64,7 @@ class SecretsFlow(unittest.TestCase):
         a = dict(name='XXX_TOKEN', description='Test token')
         b = dict(name='YYY_SECRET', description='Test secret')
         for item, value in [(a, first), (b, second)]:
-            self.assertEqual(self.call('set_secret', value=value, **item), item)
+            self.assertEqual(self.call('set_secret', value=value, **item), {})
             self.assertEqual(self.call('get_secret', name=item['name']), item)
         self.assertEqual(self.call('list_secrets'), {'secrets': [a, b]})
         self.assertEqual(json.loads(self.command('--list')), {'secrets': [a, b]})
@@ -72,9 +72,9 @@ class SecretsFlow(unittest.TestCase):
                  "import hashlib,os; print(hashlib.sha256((os.environ['XXX_TOKEN'] + "
                  "os.environ['YYY_SECRET']).encode()).hexdigest())"]
         self.assertEqual(self.command(*probe).strip(), hashlib.sha256((first + second).encode()).hexdigest())
-        self.call('set_secret', value=replacement, **a)
+        self.assertEqual(self.call('set_secret', value=replacement, **a), {})
         self.assertEqual(self.command(*probe).strip(), hashlib.sha256((replacement + second).encode()).hexdigest())
-        self.call('delete_secret', name=a['name'], confirm=a['name'])
+        self.assertEqual(self.call('delete_secret', name=a['name'], confirm=a['name']), {})
         self.assertEqual(self.command(*probe, status=1), '')
         self.assertEqual(json.loads(self.command('--list')), {'secrets': [b]})
 

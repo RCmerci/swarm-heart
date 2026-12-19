@@ -84,10 +84,15 @@ class ClientTest(unittest.TestCase):
         host_key = self.home / 'host.pub'
         subprocess.run(['ssh-keygen', '-qt', 'ed25519', '-N', '', '-f', host_key.with_suffix('')], check=True)
         pin = ' '.join(host_key.read_text().split()[:2])
-        host_fingerprint = subprocess.check_output(['ssh-keygen', '-lf', host_key], text=True).split()[1]
         reply = {'scope': '*', 'fingerprint': fingerprint, 'vms': []}
 
+        ssh = dict(hostname='lab.local', username='lume', host_key=pin)
+        vm = dict(name='one', port=2201, mode='desktop', state='ready', ssh_keys='applied', ssh=ssh)
+
         def call(tool, **args):
+            if tool == 'list_vms':
+                self.assertEqual(args, {})
+                return {'vms': [dict(name='two', port=2202, mode='desktop', state='stopped'), vm]}
             self.assertEqual((tool, args), ('authorize_ssh_key', {'target': '*', 'public_key': public}))
             return reply
 
@@ -98,38 +103,37 @@ class ClientTest(unittest.TestCase):
         for bad in (dict(reply, fingerprint='wrong'), dict(reply, scope='current'), dict(reply, host_ca=pin)):
             with self.assertRaises(ValueError):
                 codex_http.authorize(lambda *a, **kw: bad, key, 'lab.local')
-        reply['vms'] = [
-            {'name': 'two', 'port': 2202, 'status': 'pending'},
-            {'name': 'one', 'status': 'applied', 'alias': 'sh-vm-one-' + 'a' * 32 + '.swarm',
-             'ip': '192.0.2.2', 'port': 2201, 'command': 'ignored',
-             'host_key': pin, 'host_key_fingerprint': host_fingerprint}]
-        for invalid in (dict(host_key_fingerprint='wrong'), dict(host_key=pin + ' comment'), dict(host_ca=pin)):
-            bad = dict(reply, vms=[dict(reply['vms'][1], **invalid)])
+        reply['vms'] = [dict(name='two', status='pending'), dict(name='one', status='applied')]
+        for invalid in (dict(hostname='other.local'), dict(username='root'), dict(host_key=pin + ' comment'),
+                        dict(host_key=''), dict(command='ignored'), dict(tailscale_hostname='lab.local')):
+            vm['ssh'] = dict(ssh, **invalid)
             with self.assertRaises(ValueError), patch('subprocess.run') as run, redirect_stdout(io.StringIO()):
-                codex_http.authorize(lambda *a, **kw: bad, key, 'lab.local')
+                codex_http.authorize(call, key, 'lab.local')
             run.assert_not_called()
+        vm['ssh'] = ssh
         with patch('subprocess.run') as run, redirect_stdout(io.StringIO()) as output:
             run.return_value.stdout = b'lume\n'
             codex_http.authorize(call, key, 'lab.local')
             args = run.call_args.args[0]
             self.assertEqual(args[-3:], ['lume@lab.local', '/usr/bin/id', '-un'])
             self.assertIn('-oBatchMode=yes', args)
-            self.assertIn('-oKnownHostsCommand=/bin/echo ' + reply['vms'][1]['alias'] + ' ' + pin, args)
+            self.assertIn('-oKnownHostsCommand=/bin/echo swarm-one ' + pin, args)
             self.assertEqual(args[args.index('-p') + 1], '2201')
             self.assertFalse(any(arg.startswith('-oProxyCommand=') for arg in args))
             self.assertIn(str(key.with_suffix('')), args)
-            self.assertNotIn('ignored', args)
+            self.assertIn('-oStrictHostKeyChecking=yes', args)
         self.assertIn('one verified', output.getvalue())
         self.assertIn('two pending', output.getvalue())
         self.assertNotIn('BatchMode', output.getvalue())
-        self.assertNotIn('ignored', output.getvalue())
+        ssh['hostname'] = 'lab.example.ts.net'
         with patch('subprocess.run') as run, patch.object(Path, 'is_socket', return_value=True), redirect_stdout(io.StringIO()):
             run.return_value.stdout = b'lume\n'
             codex_http.authorize(call, key, 'lab.example.ts.net')
             args = run.call_args.args[0]
             self.assertIn('-oProxyCommand=/opt/homebrew/bin/tailscale --socket=' +
                           str(self.home / '.swarm-heart/tailscale/control.sock') + ' nc %h %p', args)
-            self.assertIn('-oKnownHostsCommand=/bin/echo ' + reply['vms'][1]['alias'] + ' ' + pin, args)
+            self.assertIn('-oKnownHostsCommand=/bin/echo swarm-one ' + pin, args)
+        ssh['hostname'] = 'lab.local'
         key.with_suffix('').rename(self.home / 'agent-only')
         reply['vms'][0]['status'] = 'policy_required'
         with patch('subprocess.run') as run, redirect_stdout(io.StringIO()) as output:
@@ -141,6 +145,25 @@ class ClientTest(unittest.TestCase):
         self.assertIn('one unverified', output.getvalue())
         self.assertIn('-p 2201', output.getvalue())
         self.assertNotIn('-p 2202', output.getvalue())
+
+    def test_unavailable_ssh(self):
+        vm = dict(name='one', port=2201, mode='shared-desktop', state='ready', ssh_keys='failed')
+
+        def call(tool):
+            self.assertEqual(tool, 'list_vms')
+            return {'vms': [vm]}
+
+        with patch('subprocess.run') as run:
+            self.assertFalse(codex_http.check_login(codex_http.inventory(call, 'lab.local')['one']))
+            vm['ssh'] = {}
+            with self.assertRaises(ValueError):
+                codex_http.inventory(call, 'lab.local')
+            del vm['ssh']
+            vm['ssh_keys'] = 'applied'
+            self.assertFalse(codex_http.check_login(codex_http.inventory(call, 'lab.example.ts.net')['one']))
+            with self.assertRaises(ValueError):
+                codex_http.inventory(call, 'lab.local')
+            run.assert_not_called()
 
     def test_preflight(self):
         pem = self.home / 'public.pem'

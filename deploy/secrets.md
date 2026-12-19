@@ -23,10 +23,10 @@ Use the administrator endpoint. All four calls require the Host ID in `host`.
 
 | Tool | Other arguments | Result |
 | --- | --- | --- |
-| `set_secret` | `name`, `description`, `value` | Create or replace a secret and return its name and description |
+| `set_secret` | `name`, `description`, `value` | Create or replace a secret and return `{}` |
 | `get_secret` | `name` | Return one name and description |
 | `list_secrets` | None | List names and descriptions in name order |
-| `delete_secret` | `name`, `confirm` equal to the name | Delete the entry for every VM |
+| `delete_secret` | `name`, `confirm` equal to the name | Delete the entry for every VM and return `{}` |
 
 Use uppercase ASCII names matching `[A-Z][A-Z0-9_]{0,63}`. The service rejects reserved environment controls such as `PATH`, `LD_*`, and `DYLD_*`. Each description must contain visible text and fit in 256 characters. Each value must contain 1 to 8192 UTF-8 bytes without NUL. The store holds up to 40 names.
 

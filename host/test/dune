@@ -17,6 +17,6 @@
 
 (rule
  (alias runtest)
- (deps fake_tools.py ../../deploy/guest-sshd.conf ../../mcp/server.py
+ (deps fake_tools.py ../../deploy/guest-sshd.conf ../../mcp/server.py ../../acceptance/guest_ssh.py
        ../../deploy/pi/settings.json ../../deploy/pi/mcp.json)
  (action (run python3 %{dep:test_fleet.py} %{exe:../swarm_host.exe})))

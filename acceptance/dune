@@ -8,3 +8,9 @@
  (alias runtest)
  (deps ../mcp/server.py ../deploy/skills/secrets-inspect/secrets-inspect)
  (action (run python3 -B %{dep:test_secrets.py})))
+
+(rule
+ (alias runtest)
+ (deps ../swarm_config.py ../config.example.json ../mcp/server.py mac_client.py codex_http.py guest_ssh.py)
+ (action (run python3 -B %{dep:test_mac_client.py}
+              ClientTest.test_authorize_client ClientTest.test_unavailable_ssh)))

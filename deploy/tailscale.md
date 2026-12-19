@@ -82,7 +82,7 @@ Use this setup only for trusted operators.
    ```
 
 10. Run `list_vms`. For full SSH access, call `authorize_ssh_key` with `target: "*"` and the administrator's Ed25519 public key.
-    Use the returned SSH command to verify the VM host key and login.
+    Run `python3 -B acceptance/codex_http.py --check-vm` to verify the configured VM host key and login.
     Start a fresh Codex process after changing the endpoint or token. The userspace Mac profile uses an SSH ProxyCommand for SSH connections only.
 
 To revoke administrator access, remove the device share and grants. Rotate the remote token and restart MCP.
@@ -115,7 +115,7 @@ Repeat the check after disabling the endpoint to verify that the MCP port also r
 2. Call `list_vms` to find the assigned port. Check the name before granting access.
 3. Get the colleague's Ed25519 public key. Confirm its fingerprint with the colleague.
 4. Call `authorize_ssh_key` with the Host, VM name as `target`, and `public_key`.
-5. Wait for `ssh_keys: applied` and `tailscale_command` in `list_vms`.
+5. Wait for `ssh_keys: applied` and a Tailscale hostname under `ssh` in `list_vms`.
 6. Check the [Tailscale sharing policy](https://tailscale.com/docs/features/sharing) before inviting the colleague.
 
 Grant only the assigned TCP port. Replace the example address with the Host's `tailctl ip -4`.
@@ -142,15 +142,9 @@ Verify the Host SSH key against the LAN fingerprint before saving a Herdr profil
 
 ## Connect with SSH
 
-With the standard Tailscale app, use the full MagicDNS name from `tailscale_command`.
-The command pins the VM's Ed25519 key from MCP and ignores local SSH configuration.
-On a userspace client, insert the following argument after `/usr/bin/ssh` in that command. Replace `ACCOUNT` with the local account name. The Mac authorization check adds this option when it finds the userspace socket.
+Read `port` and `ssh` from the authenticated `list_vms` response. Use `ssh.tailscale_hostname` if present. Otherwise use the MagicDNS name in `ssh.hostname` from the Tailscale endpoint. Wait for the port forward if the name is missing.
 
-```sh
-'-oProxyCommand=/opt/homebrew/bin/tailscale --socket=/Users/ACCOUNT/.swarm-heart/tailscale/control.sock nc %h %p'
-```
-
-Verify the first connection with that command before configuring Herdr.
+The Mac client pins `ssh.host_key` and adds the userspace proxy when it finds the local control socket. Run `python3 -B acceptance/codex_http.py --check-vm` with the registered Tailscale endpoint to verify login.
 
 For regular SSH and Herdr, set a host-specific proxy in `~/.ssh/config` on userspace clients.
 Use an absolute path to the socket. Substitute the full name and the local account.
@@ -160,7 +154,13 @@ Host lab.example.ts.net
     ProxyCommand /opt/homebrew/bin/tailscale --socket=/Users/ACCOUNT/.swarm-heart/tailscale/control.sock nc %h %p
 ```
 
-For other SSH clients, compare the presented Ed25519 fingerprint with `host_key_fingerprint` in the authenticated MCP response. Reject a mismatch.
+For clients that display a fingerprint, calculate it from the trusted `ssh.host_key` value.
+Replace the placeholder with the full public key. Reject a mismatch before accepting a new key.
+
+```sh
+printf '%s\n' 'ssh-ed25519 <base64>' | ssh-keygen -lf -
+```
+
 Use the actual port and name in both commands.
 
 ```sh
